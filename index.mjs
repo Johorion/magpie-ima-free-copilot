@@ -1,4 +1,4 @@
-﻿// OpenCode provider plugin for ima (腾讯 ima.copilot), the AI knowledge
+// OpenCode provider plugin for ima (腾讯 ima.copilot), the AI knowledge
 // workbench. magpie has no built-in for it, so the provider id is `ima` and
 // an agent set to `ima/<model>` talks to the models on the signed-in ima
 // account, against that account's own 算力.
@@ -53,16 +53,119 @@
 // chipchipss/buddyhub (Go, a running gateway) and whynpc9/opencli-plugin-ima
 // (Node). buddyhub's notes say its version was ported from ima2api.
 
+import { spawn } from "node:child_process"
+import { networkInterfaces } from "node:os"
+import { fileURLToPath } from "node:url"
+import { importLocalLogin, saveSeed, localClientStatus } from "./ima-local-free.mjs"
+
+/** 把免费档拿到的 access/refresh/uid 拼成插件内部用的 cookie 形状 */
+function toAuthCookieOf(state) {
+  return `IMA-TOKEN=${state.access}; IMA-REFRESH-TOKEN=${state.refresh}; IMA-UID=${state.uid}`
+}
+
+// 扫码登录的 HTTP 服务必须是常驻独立进程：`magpie plugin login` 是命令行进程，
+// authorize() 在它里面跑，命令一结束服务就没了，页面只会看到「会话已失效」。
+// 所以这里叫醒一个 detached 守护进程，插件只读它写下的结果。
+const QR_PORT = Number(process.env.IMA_QR_PORT ?? 4391)
+const QR_INTERNAL = `http://127.0.0.1:${QR_PORT}`
+// 二维码页要能在「扫码的那台手机」上打开，所以默认给本机局域网地址。
+// 之前这里写死成 NAS 的 192.168.5.14，搬到别的机器后二维码仍指向 NAS，
+// 手机打得开也回调不回来。现在按网卡自动选，IMA_QR_PUBLIC 仍可覆盖。
+function detectLanAddress() {
+  try {
+    const nets = networkInterfaces()
+    const candidates = []
+    for (const list of Object.values(nets)) {
+      for (const net of list ?? []) {
+        if (net.family !== "IPv4" && net.family !== 4) continue
+        if (net.internal) continue
+        candidates.push(net.address)
+      }
+    }
+    // 优先常见内网段，避免选到 VPN / 虚拟网卡
+    const rank = (ip) =>
+      ip.startsWith("192.168.") ? 0 :
+      ip.startsWith("10.") ? 1 :
+      /^172\.(1[6-9]|2\d|3[01])\./.test(ip) ? 2 : 3
+    candidates.sort((a, b) => rank(a) - rank(b))
+    return candidates[0] ?? "127.0.0.1"
+  } catch {
+    return "127.0.0.1"
+  }
+}
+const QR_PUBLIC = String(
+  process.env.IMA_QR_PUBLIC ?? `http://${detectLanAddress()}:${QR_PORT}`
+).replace(/\/+$/, "")
+const QR_DAEMON = fileURLToPath(new URL("./qr-daemon.mjs", import.meta.url))
+
+let qrDaemonStarting = null
+
+/** 确保扫码守护进程在跑：端口能应答就当活着，否则 detached 起一个。 */
+async function ensureQrDaemon() {
+  const alive = async () => {
+    try {
+      const r = await fetch(`${QR_INTERNAL}/q/result`, { signal: AbortSignal.timeout(1500) })
+      return r.ok
+    } catch {
+      return false
+    }
+  }
+  if (await alive()) return true
+  if (qrDaemonStarting) return qrDaemonStarting
+  qrDaemonStarting = (async () => {
+    try {
+      const child = spawn(process.execPath, [QR_DAEMON], {
+        detached: true,
+        stdio: "ignore",
+        env: { ...process.env, IMA_QR_PORT: String(QR_PORT) },
+      })
+      child.unref()
+    } catch {
+      /* 起不来交给下面的探测判断 */
+    }
+    for (let i = 0; i < 20; i++) {
+      await new Promise((r) => setTimeout(r, 400))
+      if (await alive()) return true
+    }
+    return false
+  })()
+  try {
+    return await qrDaemonStarting
+  } finally {
+    qrDaemonStarting = null
+  }
+}
+
+/** 等守护进程写出比 since 更新的登录结果。 */
+async function waitQrDaemon(since, timeoutMs = 285000) {
+  const end = Date.now() + timeoutMs
+  while (Date.now() < end) {
+    try {
+      const r = await fetch(`${QR_INTERNAL}/q/result`, { signal: AbortSignal.timeout(4000) })
+      const j = await r.json()
+      if (j && j.cookie && Number(j.at) > since) return { ok: true, ...j }
+    } catch {
+      /* 守护进程可能刚重启，继续等 */
+    }
+    await new Promise((r) => setTimeout(r, 1200))
+  }
+  return { ok: false, error: "扫码超时（5 分钟），请重新点登录" }
+}
 import { randomBytes, randomUUID } from "node:crypto"
 
 // HOST is ima's base. IMA_HOST overrides it, which is what the tests point at
 // a fake ima with —the same trick trae's package uses for its own hosts.
 const HOST = String(process.env.IMA_HOST ?? "https://ima.qq.com").replace(/\/+$/, "")
+
+// 内联图标（package.json 里指向 GitHub raw，国内拉不到会退化成 generic）
+const ICON = "data:image/svg+xml;base64,PHN2ZyB2aWV3Qm94PSIwIDAgMjQgMjQiIGZpbGw9Im5vbmUiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyI+PGcgY2xpcC1wYXRoPSJ1cmwoIzpyMDotMykiPjxyZWN0IHg9IjIiIHk9IjIiIHdpZHRoPSIyMCIgaGVpZ2h0PSIyMCIgcng9IjMuMzMzMzMiIGZpbGw9IndoaXRlIj48L3JlY3Q+PGcgZmlsdGVyPSJ1cmwoIzpyMDotMCkiPjxjaXJjbGUgY3g9IjcuMDU4NTkiIGN5PSIxOS42MzY3IiByPSI4LjE4MzU5IiBmaWxsPSIjNERFRTlFIj48L2NpcmNsZT48L2c+PGcgZmlsdGVyPSJ1cmwoIzpyMDotMSkiPjxjaXJjbGUgY3g9IjIuMTc1NzgiIGN5PSI5Ljc1MzkxIiByPSI5LjkwMjM0IiBmaWxsPSIjRjZGN0ZBIj48L2NpcmNsZT48L2c+PGcgZmlsdGVyPSJ1cmwoIzpyMDotMikiPjxjaXJjbGUgY3g9IjE1LjI0MjIiIGN5PSIyNi4yMTg4IiByPSI5LjE0MDYyIiBmaWxsPSIjRDZFODA3Ij48L2NpcmNsZT48L2c+PGcgY2xpcC1wYXRoPSJ1cmwoIzpyMDotNCkiPjxwYXRoIGQ9Ik0yMC44NzM0IDcuNTEzODNDMjEuNzIxIDYuNzk1MTcgMjEuNTUzIDUuMTg3OTQgMjAuNTAyOCAzLjkyMDUxQzE5LjQ1MjUgMi42NTMwOSAxNy45MTMzIDIuMjExNzMgMTcuMDcwMSAyLjkzMDc5QzE2LjIyNjggMy42NDk4NCAxNi4zOTA1IDUuMjU2NjggMTcuNDQwNyA2LjUyNDExQzE4LjQ5MSA3Ljc5MTUzIDIwLjAyNTUgOC4yMzQ0NSAyMC44NzM0IDcuNTEzODNaIiBmaWxsPSJibGFjayI+PC9wYXRoPjxwYXRoIGQ9Ik0zLjEyNjMyIDcuNTEzODNDMi4yNzkxOSA2Ljc5NTE3IDIuNDQ2ODIgNS4xODc5NCAzLjQ5NzUzIDMuOTIwNTFDNC41NDgyNSAyLjY1MzA5IDYuMDg2MjIgMi4yMTE3MyA2LjkyOTg0IDIuOTMwNzlDNy43NzM0NiAzLjY0OTg0IDcuNjA5MzQgNS4yNTY2OCA2LjU1ODYzIDYuNTI0MTFDNS41MDc5MiA3Ljc5MTUzIDMuOTczODUgOC4yMzQ0NSAzLjEyNjMyIDcuNTEzODNaIiBmaWxsPSJibGFjayI+PC9wYXRoPjxwYXRoIGQ9Ik01Ljg5OTU5IDE0LjcyMTVDNS4wNTI3MiAxNC4wMDI0IDUuMjIwMyAxMi4zOTUgNi4yNzA2OSAxMS4xMjc4QzcuMzIxMDggOS44NjA2MSA4Ljg1ODU4IDkuNDE3NjQgOS43MDE5NCAxMC4xMzY0QzEwLjU0NTMgMTAuODU1MSAxMC4zODEyIDEyLjQ2MjYgOS4zMzEyMyAxMy43MzAxQzguMjgxMjMgMTQuOTk3NyA2Ljc0Njg2IDE1LjQ0MDMgNS44OTk1OSAxNC43MjE1WiIgZmlsbD0iYmxhY2siPjwvcGF0aD48cGF0aCBkPSJNMTQuNjY3MSAxMy43MzAxQzEzLjYxNzEgMTIuNDYyMiAxMy40NDk1IDEwLjg1NDcgMTQuMjk2NCAxMC4xMzY0QzE1LjE0MzIgOS40MTgwMyAxNi42NzkyIDkuODU5ODIgMTcuNzI3NiAxMS4xMjc4QzE4Ljc3NiAxMi4zOTU4IDE4Ljk0NTYgMTQuMDAyOCAxOC4wOTg3IDE0LjcyMTVDMTcuMjUxOCAxNS40NDAzIDE1LjcxMzUgMTQuOTkzOCAxNC42NjcxIDEzLjczMDFaIiBmaWxsPSJibGFjayI+PC9wYXRoPjxwYXRoIGQ9Ik0xMS45OTgzIDE1LjEwOTVDMTIuNzMyNyAxNS4xMDk1IDEzLjMyNjQgMTQuNzQxNiAxMy4zMjY0IDE0LjI4OTJDMTMuMzI2NCAxMy44MzY5IDEyLjczMjcgMTMuNDY4OSAxMS45OTgzIDEzLjQ2ODlDMTEuMjYzOSAxMy40Njg5IDEwLjY3MDIgMTMuODM2OSAxMC42NzAyIDE0LjI4OTJDMTAuNjcwMiAxNC43NDE2IDExLjI2MzkgMTUuMTA5NSAxMS45OTgzIDE1LjEwOTVaIiBmaWxsPSJibGFjayI+PC9wYXRoPjwvZz48L2c+PGRlZnM+PGZpbHRlciBpZD0iOnIwOi0wIiB4PSItOC45Mzc1IiB5PSIzLjY0MDYzIiB3aWR0aD0iMzEuOTkyMiIgaGVpZ2h0PSIzMS45OTIyIiBmaWx0ZXJVbml0cz0idXNlclNwYWNlT25Vc2UiIGNvbG9yLWludGVycG9sYXRpb24tZmlsdGVycz0ic1JHQiI+PGZlRmxvb2QgZmxvb2Qtb3BhY2l0eT0iMCIgcmVzdWx0PSJCYWNrZ3JvdW5kSW1hZ2VGaXgiPjwvZmVGbG9vZD48ZmVCbGVuZCBtb2RlPSJub3JtYWwiIGluPSJTb3VyY2VHcmFwaGljIiBpbjI9IkJhY2tncm91bmRJbWFnZUZpeCIgcmVzdWx0PSJzaGFwZSI+PC9mZUJsZW5kPjxmZUdhdXNzaWFuQmx1ciBzdGREZXZpYXRpb249IjMuOTA2MjUiIHJlc3VsdD0iZWZmZWN0MV9mb3JlZ3JvdW5kQmx1cl80NzI1XzYxMzQzIj48L2ZlR2F1c3NpYW5CbHVyPjwvZmlsdGVyPjxmaWx0ZXIgaWQ9IjpyMDotMSIgeD0iLTExLjYzMjgiIHk9Ii00LjA1NDY5IiB3aWR0aD0iMjcuNjE3MiIgaGVpZ2h0PSIyNy42MTcyIiBmaWx0ZXJVbml0cz0idXNlclNwYWNlT25Vc2UiIGNvbG9yLWludGVycG9sYXRpb24tZmlsdGVycz0ic1JHQiI+PGZlRmxvb2QgZmxvb2Qtb3BhY2l0eT0iMCIgcmVzdWx0PSJCYWNrZ3JvdW5kSW1hZ2VGaXgiPjwvZmVGbG9vZD48ZmVCbGVuZCBtb2RlPSJub3JtYWwiIGluPSJTb3VyY2VHcmFwaGljIiBpbjI9IkJhY2tncm91bmRJbWFnZUZpeCIgcmVzdWx0PSJzaGFwZSI+PC9mZUJsZW5kPjxmZUdhdXNzaWFuQmx1ciBzdGREZXZpYXRpb249IjEuOTUzMTIiIHJlc3VsdD0iZWZmZWN0MV9mb3JlZ3JvdW5kQmx1cl80NzI1XzYxMzQzIj48L2ZlR2F1c3NpYW5CbHVyPjwvZmlsdGVyPjxmaWx0ZXIgaWQ9IjpyMDotMiIgeD0iLTEuNzEwOTQiIHk9IjkuMjY1NjMiIHdpZHRoPSIzMy45MDYyIiBoZWlnaHQ9IjMzLjkwNjIiIGZpbHRlclVuaXRzPSJ1c2VyU3BhY2VPblVzZSIgY29sb3ItaW50ZXJwb2xhdGlvbi1maWx0ZXJzPSJzUkdCIj48ZmVGbG9vZCBmbG9vZC1vcGFjaXR5PSIwIiByZXN1bHQ9IkJhY2tncm91bmRJbWFnZUZpeCI+PC9mZUZsb29kPjxmZUJsZW5kIG1vZGU9Im5vcm1hbCIgaW49IlNvdXJjZUdyYXBoaWMiIGluMj0iQmFja2dyb3VuZEltYWdlRml4IiByZXN1bHQ9InNoYXBlIj48L2ZlQmxlbmQ+PGZlR2F1c3NpYW5CbHVyIHN0ZERldmlhdGlvbj0iMy45MDYyNSIgcmVzdWx0PSJlZmZlY3QxX2ZvcmVncm91bmRCbHVyXzQ3MjVfNjEzNDMiPjwvZmVHYXVzc2lhbkJsdXI+PC9maWx0ZXI+PGNsaXBQYXRoIGlkPSI6cjA6LTMiPjxyZWN0IHg9IjIiIHk9IjIiIHdpZHRoPSIyMCIgaGVpZ2h0PSIyMCIgcng9IjMuMzMzMzMiIGZpbGw9IndoaXRlIj48L3JlY3Q+PC9jbGlwUGF0aD48Y2xpcFBhdGggaWQ9IjpyMDotNCI+PHJlY3Qgd2lkdGg9IjIwIiBoZWlnaHQ9IjEzLjgyODEiIGZpbGw9IndoaXRlIiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgyIDIpIj48L3JlY3Q+PC9jbGlwUGF0aD48L2RlZnM+PC9zdmc+"
 const API = HOST + "/cgi-bin"
 const INIT_SESSION = HOST + "/cgi-bin/session_logic/init_session"
 const QA = HOST + "/cgi-bin/assistant/qa"
 const REFRESH = HOST + "/auth_login/refresh"
 const MODELS_PATH = HOST + "/cgi-bin/model_manage/get_models"
+// 算力流水：tab=1 支出、tab=2 收入（含「每日登录福利」）
+const HISTORY_PATH = HOST + "/cgi-bin/token_manager/get_history"
 
 const NPM = "@ai-sdk/openai-compatible"
 
@@ -113,6 +216,8 @@ const SCENE = { KB: {}, COPILOT: { scene: 1 } }
 // models are listed once, bare, because they are the same model in both and
 // answer on either robot.
 const COPILOT_PREFIX = "copilot/"
+// FREE_PREFIX 标出知识库那批不扣算力的模型，列表里按前缀就能分开看。
+const FREE_PREFIX = "free/"
 
 // MODELS is the static list, [id, name, context, type, model_id, thinking].
 // Every row here was read off a real account's /cgi-bin/model_manage/get_models
@@ -180,6 +285,61 @@ function cookieField(cookie, key) {
     if (i > 0 && part.slice(0, i).trim() === key) return part.slice(i + 1).trim()
   }
   return ""
+}
+
+// extractImaCookie pulls the x-ima-cookie value out of whatever the user pasted.
+//
+// ima's tokens are HttpOnly, so document.cookie cannot see them and no
+// bookmarklet can either — the only place the real value exists is the outgoing
+// request. The easiest way to get it out of the browser is DevTools → Network →
+// right-click the /cgi-bin/assistant/qa request → Copy → Copy as cURL, which
+// carries the header verbatim. Accepting that shape (plus HAR/JSON exports and
+// the plain header line) saves the user from hand-picking one line out of a
+// request dump.
+function extractImaCookie(raw) {
+  const text = String(raw ?? "")
+  // Windows Chrome escapes quotes in "Copy as cURL" as ^"
+  const normalised = text.replace(/\^"/g, '"')
+
+  // ① cURL: -H 'x-ima-cookie: …'  /  --header "x-ima-cookie: …"
+  {
+    const re = /(?:-H|--header)\s+['"]\s*x-ima-cookie\s*:\s*([^'"]+)['"]/gi
+    let m
+    while ((m = re.exec(normalised))) {
+      const v = m[1].trim()
+      if (/IMA-TOKEN=/.test(v)) return v
+    }
+  }
+
+  // ② HAR / JSON: "x-ima-cookie":"…"
+  {
+    const m = /"x-ima-cookie"\s*:\s*"((?:[^"\\]|\\.)*)"/i.exec(text)
+    if (m) {
+      const v = m[1].replace(/\\"/g, '"').replace(/\\\\/g, "\\").trim()
+      if (/IMA-TOKEN=/.test(v)) return v
+    }
+  }
+
+  // ③ HAR entries: {"name":"x-ima-cookie","value":"…"}
+  {
+    const m = /"name"\s*:\s*"x-ima-cookie"\s*,\s*"value"\s*:\s*"((?:[^"\\]|\\.)*)"/i.exec(text)
+    if (m) {
+      const v = m[1].replace(/\\"/g, '"').replace(/\\\\/g, "\\").trim()
+      if (/IMA-TOKEN=/.test(v)) return v
+    }
+  }
+
+  // ④ 整行 `x-ima-cookie: …`
+  {
+    const named = text
+      .split(/\r?\n/)
+      .map((l) => /^\s*x-ima-cookie\s*:\s*(.+)$/i.exec(l))
+      .find(Boolean)
+    if (named) return named[1].trim()
+  }
+
+  // ⑤ 裸值
+  return text.replace(/^\s*x-ima-cookie\s*:\s*/i, "").trim()
 }
 
 // withToken is the cookie with its IMA-TOKEN replaced (a renewal's), which is
@@ -893,9 +1053,21 @@ async function readModels(a) {
       // both robots and is charged at no 算力, so it is listed once.
       const custom = row?.describe === "自定义模型" || type === 1000000
       const copilot = kind === "COPILOT" && !custom
+      // 原来这里 `if (!copilot) continue`，把知识库那批「免费问答」模型全丢了。
+      // 现在两批都收：copilot 那 13 个按算力计费，知识库那几个不扣算力。
+      // 免费的那批 id 加 free/ 前缀，和 copilot/ 明确分开，用户一眼能看出
+      // 哪条不花钱；同一个模型（Hy3）在两边的 type 不同，不会互相顶掉。
+      const free = kind !== "COPILOT" && !custom
+      if (!copilot && !free) continue
       // model_type 100000 is CopilotDefault — "自动选择最优模型", whose name is
       // Chinese and slugifies to nothing, so it is named for what it is
-      const id = copilot ? COPILOT_PREFIX + (type === 100000 ? "auto" : slug(name)) : custom ? slug(name) : knownKbId(type, modelId)
+      const id = copilot
+        ? COPILOT_PREFIX + (type === 100000 ? "auto" : slug(name))
+        : free
+          ? FREE_PREFIX + knownKbId(type, modelId)
+          : custom
+            ? slug(name)
+            : knownKbId(type, modelId)
       if (seen.has(id)) continue
       seen.add(id)
       const known = copilot ? null : MODELS.find((m) => Number(m[3]) === type && m[4] === String(modelId))
@@ -910,9 +1082,12 @@ async function readModels(a) {
         command: copilot ? 2000 : undefined,
         rate: copilot ? rateOf(row) : "",
         rateValue: copilot ? rateValueOf(row) : null,
-        thinking: false,
+        // 标成 thinking 后 magpie 才会给出 reasoning_effort 开关，
+        // 那个开关会变成 enable_enhancement（见 enhanceOf）。
+        thinking: copilot,
         custom,
         copilot,
+        free,
       })
       if (row?.is_default === true) preferred[kind] = String(modelId)
       const pref = String(env?.preferred_model_id ?? "")
@@ -1041,7 +1216,24 @@ function conversationOf(chat, session) {
 // role, so they are part of the question), and the question itself.
 const opening = (carried, instructions, question) => [carried, instructions, question].filter(Boolean).join("\n\n")
 
-async function qa(a, sessionId, question, model) {
+// enhanceOf decides whether ima's 增强（更深思考）开关被打开。
+//
+// ima 没有"思考档位"这种连续参数 —— 只有一个 enable_enhancement 布尔。
+// 实测同一个问题（鸡兔同笼，hy4-flash）：
+//   false → 9 个 thinking 块，输出 5,626 字
+//   true  → 15 个 thinking 块，输出 8,043 字
+// 所以这里把它接到标准的 reasoning_effort 上：high/medium 开，none/low/缺省关。
+// IMA_ENHANCE=1 可以强制全局打开。
+function enhanceOf(chat) {
+  if (String(process.env.IMA_ENHANCE ?? "") === "1") return true
+  const e = String(chat?.reasoning_effort ?? chat?.reasoningEffort ?? "").toLowerCase()
+  const on = e === "high" || e === "medium"
+  // 留一行日志，否则"没生效"和"模型本来就答得短"分不清
+  console.log(`[ima] reasoning_effort="${e || "(无)"}" → enable_enhancement=${on}`)
+  return on
+}
+
+async function qa(a, sessionId, question, model, enhance = false) {
   const res = await fetch(QA, {
     method: "POST",
     headers: headers(a, {
@@ -1057,7 +1249,10 @@ async function qa(a, sessionId, question, model) {
       question_type: 2,
       command_info: model.copilot ? { type: model.command ?? 2000, copilot_qa_info: {} } : { question_info: {} },
       client_id: randomUUID(),
-      model_info: { model_type: model.type, model_id: model.modelId, enable_enhancement: false },
+      // enable_enhancement 是 ima 唯一能调「思考深度」的开关（实测同一问题：
+      // false 9 个 thinking 块 / 5626 字，true 15 块 / 8043 字）。
+      // 它原本写死 false，现在由请求的 reasoning_effort 或 IMA_ENHANCE=1 决定。
+      model_info: { model_type: model.type, model_id: model.modelId, enable_enhancement: !!enhance },
       // copilot carries a tool list; this sends none, because nothing here
       // will execute a call ima's copilot makes
       ...(model.copilot ? { history_info: {}, client_tools: [] } : {}),
@@ -1137,6 +1332,8 @@ export const ImaAuthPlugin = async ({ client, $ }) => {
     // 20-message session would spend most of the window on it
     const instructions = systemText(chat)
     if (instructions) systems.set(conv, instructions)
+    // thinking depth: ima only has this one boolean, driven by reasoning_effort
+    const enhance = enhanceOf(chat)
 
     const robot = model.robot ?? ROBOT.KB
     let entry = getSession(a, conv, robot)
@@ -1151,10 +1348,10 @@ export const ImaAuthPlugin = async ({ client, $ }) => {
       const id = await initSession(a, question, robot)
       entry = { id, turns: [] }
       putSession(a, conv, entry, robot)
-      return { entry, res: await qa(a, id, opening(carried, systems.get(conv), question), model) }
+      return { entry, res: await qa(a, id, opening(carried, systems.get(conv), question), model, enhance) }
     }
     try {
-      return { entry, res: await qa(a, entry.id, question, model) }
+      return { entry, res: await qa(a, entry.id, question, model, enhance) }
     } catch (e) {
       // the session died (a spent one, or one ima has expired server-side):
       // a new one, carrying the earlier turns, and the same question again
@@ -1164,7 +1361,7 @@ export const ImaAuthPlugin = async ({ client, $ }) => {
       const id = await initSession(a, question, robot)
       const next = { id, turns: [] }
       putSession(a, conv, next, robot)
-      return { entry: next, res: await qa(a, id, opening(before, systems.get(conv), question), model) }
+      return { entry: next, res: await qa(a, id, opening(before, systems.get(conv), question), model, enhance) }
     }
   }
 
@@ -1326,6 +1523,7 @@ export const ImaAuthPlugin = async ({ client, $ }) => {
 
     auth: {
       provider: "ima",
+      icon: ICON,
       // magpie renews ahead of time, once per account, before its requests,
       // models and usage ask. The check inside the loader stays for OpenCode,
       // which doesn't call this — and usage renews for itself too, because a
@@ -1368,6 +1566,75 @@ export const ImaAuthPlugin = async ({ client, $ }) => {
         }
       },
 
+      // ═══ 每日签到 ═══════════════════════════════════════════════════
+      /**
+       * ima 的「每日登录福利」由服务端每天 09:00 左右自动发放（流水里
+       * title 含「每日登录福利」，record_type=1，通常 50 算力，活动期 70/90），
+       * 客户端没有「点一下领取」的动作，所以这里零写请求、只读流水。
+       *
+       * 判据只有流水：读不到就报 failed，绝不猜「大概发了吧」。
+       */
+      async checkin(getAuth) {
+        let auth
+        try {
+          auth = typeof getAuth === "function" ? await getAuth() : getAuth
+        } catch (e) {
+          return { outcome: "failed", message: `ima: 读取登录态失败：${e?.message ?? e}` }
+        }
+        const stored = fromAuth(auth)
+        if (!stored) return { outcome: "ineligible", message: "ima 尚未登录" }
+
+        let a
+        try {
+          a = await fresh(stored)
+        } catch (e) {
+          return { outcome: "failed", message: `ima: 续期失败：${e?.message ?? e}` }
+        }
+
+        // 收入流水 tab=2；第一页按时间倒序，足够覆盖当天。
+        let env
+        try {
+          env = await post(HISTORY_PATH, { tab: 2, page_size: 20 }, a, { timeout: 15_000 })
+        } catch (e) {
+          return { outcome: "failed", message: `ima: 流水读取失败：${e?.message ?? e}` }
+        }
+
+        const rows = Array.isArray(env?.records) ? env.records : []
+        // 北京时间当天 0 点，用来判定「今天」
+        const now = new Date()
+        const cstMidnight = Date.UTC(
+          now.getUTCFullYear(),
+          now.getUTCMonth(),
+          now.getUTCDate(),
+          -8,
+          0,
+          0,
+        )
+        let credit = 0
+        let found = false
+        for (const row of rows) {
+          const title = String(row?.title ?? "")
+          if (!title.includes("每日登录")) continue
+          const ts = Number(row?.ts)
+          if (!Number.isFinite(ts) || ts < cstMidnight) continue
+          const n = Number(row?.amount)
+          if (Number.isFinite(n) && n > 0) credit += n
+          found = true
+        }
+
+        if (found) {
+          return {
+            outcome: "done",
+            ...(credit > 0 ? { credit } : {}),
+            message: `每日登录福利 +${credit || "?"} 算力（服务端已自动发放，流水实证）`,
+          }
+        }
+        return {
+          outcome: "pending",
+          message: "今日的每日登录福利还没出现在流水里（ima 每天 09:00 左右自动发放）",
+        }
+      },
+
       async loader(getAuth) {
         return {
           baseURL: API,
@@ -1392,6 +1659,120 @@ export const ImaAuthPlugin = async ({ client, $ }) => {
       methods: [
         {
           type: "oauth",
+          label: "扫码登录（推荐）",
+          // 微信网站应用扫码，移植自 dsh 桌面端 JetHub 的 ima-qr-login。
+          // appid wx0d63f5de059f1d52 + redirect_uri /wikis，扫完能拿到 code，
+          // 再用 /cgi-bin/auth_login/login 换 token —— 全程不碰 HttpOnly cookie。
+          authorize: async () => {
+            const since = Date.now()
+            const ok = await ensureQrDaemon()
+            const page = `${QR_PUBLIC}/q/new`
+            if (!ok) {
+              return {
+                url: page,
+                instructions:
+                  `扫码服务没起来（端口 ${QR_PORT} 可能被占）。\n` +
+                  `手动跑：node "${QR_DAEMON}"`,
+                method: "code",
+                async callback(i) {
+                  const cookie = extractImaCookie(i?.code ?? i ?? "")
+                  const token = cookieField(cookie, "IMA-TOKEN")
+                  const uid = cookieField(cookie, "IMA-UID")
+                  if (!token || !uid) return { type: "failed", error: "这段内容里没有 IMA-TOKEN" }
+                  try {
+                    await readModels({ cookie, uid, systems: new Map() })
+                  } catch (e) {
+                    return { type: "failed", error: `ima 不接受：${e?.message ?? e}` }
+                  }
+                  return { ...toAuth(cookie, { uid, accountId: uid }), type: "success" }
+                },
+              }
+            }
+            return {
+              url: page,
+              instructions: [
+                "① 点上面的链接打开二维码页面（或手动访问）",
+                `   ${page}`,
+                "② 用微信「扫一扫」，在手机上点「确认登录」",
+                "③ 页面会自己变绿，这张卡片也会自动变成已登录",
+                "",
+                "扫码会话由常驻服务托管，刷新/重开页面都会自动换新码，",
+                "不会再出现「会话已失效」。",
+              ].join("\n"),
+              method: "auto",
+              async callback() {
+                const r = await waitQrDaemon(since)
+                if (!r?.ok) return { type: "failed", error: r?.error ?? "扫码未完成" }
+                try {
+                  await readModels({ cookie: r.cookie, uid: r.uid, systems: new Map() })
+                } catch (e) {
+                  return { type: "failed", error: `ima 不接受这次扫码登录：${e?.message ?? e}` }
+                }
+                return { ...toAuth(r.cookie, { uid: r.uid, accountId: r.uid }), type: "success" }
+              },
+            }
+          },
+        },
+        {
+          type: "oauth",
+          label: "免费档 · 读取本机 ima.copilot",
+          // 只加一种「取登录态」的入口，provider / 模型 / 额度 / 签到 / 扫码
+          // 全部沿用原有实现，扫码那条路一行没动。
+          // 本机装过 ima.copilot 并登录，就能用 DPAPI 直接解出登录态，
+          // 省掉扫码和粘 cookie 两步。
+          authorize: () => {
+            const st = localClientStatus()
+            const where =
+              st.profiles.length > 0
+                ? st.profiles.map((p) => `  ${p}`).join("\n")
+                : "  （没找到 ima.copilot 的 Preferences）"
+            return {
+              url: HOST,
+              instructions: [
+                "免费档：直接读本机已登录的 ima.copilot，不扫码、不粘 cookie。",
+                "",
+                "已找到的客户端配置：",
+                where,
+                "",
+                st.hasSeed ? "另有上次导入的种子文件可复用。" : "",
+                "",
+                "① 确认 ima.copilot 客户端登录过（登录后建议正常退出一次，让凭证落盘）。",
+                "② 点「继续」，插件会解密并保存登录态。",
+                "③ 保存后这个 provider 立刻可用，模型与额度跟扫码版完全一致。",
+              ]
+                .filter((s) => s !== "")
+                .join("\n"),
+              method: "auto",
+              opened: true,
+              async callback() {
+                let state
+                try {
+                  state = importLocalLogin()
+                } catch (e) {
+                  return { type: "failed", error: `读取本机 ima 登录态失败：${e?.message ?? e}` }
+                }
+                if (!state) {
+                  return {
+                    type: "failed",
+                    error:
+                      "没找到本机 ima.copilot 的登录态。请先打开 ima.copilot 登录；若刚退出过，再打开它一次让凭证落盘，然后重试。",
+                  }
+                }
+                const cookie = toAuthCookieOf(state)
+                // 验一下这条登录态真能用，免得存进去才发现是坏的
+                try {
+                  await readModels({ cookie, uid: state.uid, systems: new Map() })
+                } catch (e) {
+                  return { type: "failed", error: `ima 不接受这次导入：${e?.message ?? e}` }
+                }
+                saveSeed(state)
+                return { ...toAuth(cookie, { uid: state.uid, accountId: state.accountId || state.uid }), type: "success" }
+              },
+            }
+          },
+        },
+        {
+          type: "oauth",
           label: "ima account (cookie)",
           // ima has no authorization page of its own to send a browser to and
           // no token endpoint to poll, so this one is a paste: the user copies
@@ -1399,27 +1780,38 @@ export const ImaAuthPlugin = async ({ client, $ }) => {
           authorize: () => ({
             url: HOST,
             instructions: [
-              "Sign in to ima at https://ima.qq.com and send it any message.",
-              "Open DevTools (F12) → Network → click the request to /cgi-bin/assistant/qa → Request Headers.",
-              "Copy the whole value of the x-ima-cookie header and paste it below.",
-              "It must be that header's value, not the cookie store: ima answers a rebuilt cookie with 600001.",
+              "① 浏览器打开 https://ima.qq.com 登录，随便发一条消息让它产生请求。",
+              "② 按 F12 → Network → 找到 /cgi-bin/assistant/qa 那条。",
+              "③ 右键那条 → Copy → Copy as cURL（整段命令行）。",
+              "④ 把整段粘到下面即可 —— 插件会自己从里面抠出 x-ima-cookie。",
+              "",
+              "为什么必须这样：ima 的令牌是 HttpOnly，document.cookie 读不到，",
+              "扫码登录也一样拿不出来；x-ima-cookie 还带有 cookie store 里没有的字段，",
+              "用 cookie store 重建会被服务端回 600001「服务繁忙」。",
             ].join("\n"),
             method: "code",
             async callback(input) {
-              // the user may paste the bare header value, or the whole line
-              // with its name on it, or a dump with the header somewhere in
-              // it: all three are the same cookie, and taking whichever was
-              // pasted is kinder than insisting on one
-              const text = String(input?.code ?? input ?? "")
-              const named = text
-                .split(/\r?\n/)
-                .map((l) => /^x-ima-cookie\s*:\s*(.+)$/i.exec(l.trim()))
-                .find(Boolean)
-              const cookie = (named?.[1] ?? text).replace(/^x-ima-cookie\s*:\s*/i, "").trim()
+              // Accept the bare header value, the whole `x-ima-cookie: …`
+              // line, a DevTools "Copy as cURL" dump, or a HAR/JSON export.
+              // The tokens are HttpOnly, so cURL is the one that actually
+              // carries them without hand-picking a line.
+              const cookie = extractImaCookie(input?.code ?? input ?? "")
               const token = cookieField(cookie, "IMA-TOKEN")
               const uid = cookieField(cookie, "IMA-UID")
-              if (!token) return { type: "failed", error: "that value has no IMA-TOKEN; copy the whole x-ima-cookie header" }
-              if (!uid) return { type: "failed", error: "that value has no IMA-UID; copy the whole x-ima-cookie header" }
+              if (!token)
+                return {
+                  type: "failed",
+                  error:
+                    "这段内容里没有 IMA-TOKEN。\n" +
+                    "最省事的做法：F12 → Network → 右键 /cgi-bin/assistant/qa → Copy → Copy as cURL，整段粘进来。\n" +
+                    "（IMA 的令牌是 HttpOnly，document.cookie 和扫码都拿不到真值，只有发出去的请求里有。）",
+                }
+              if (!uid)
+                return {
+                  type: "failed",
+                  error:
+                    "这段内容里没有 IMA-UID。同样用 Copy as cURL 把整条请求复制过来。",
+                }
               try {
                 await readModels({ cookie, uid, systems: new Map() })
               } catch (e) {
@@ -1469,6 +1861,9 @@ function modelOf(provider, m) {
     },
     release_date: "",
     variants: m.thinking ? { on: { reasoningEffort: "high" }, off: { reasoningEffort: "none" } } : {},
+    // 免费的那批：magpie 只认 `free: true` 这一个字段（`rate: 0` 会被当成
+    // 没给倍率，不是免费），所以按官方文档写 free，再用 tag 标出来。
+    ...(m.free ? { free: true, tag: "免费" } : {}),
   }
 }
 

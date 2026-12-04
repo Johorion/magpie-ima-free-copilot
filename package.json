@@ -1,7 +1,7 @@
 {
   "name": "magpie-ima-auth",
-  "version": "0.3.1",
-  "description": "magpie/OpenCode provider plugin for ima's 知识库 and Copilot accounts (腾讯 ima.copilot)",
+  "version": "0.4.0",
+  "description": "magpie / OpenCode provider plugin for ima.copilot (腾讯 ima) — 扫码登录、免费模型、多账号与额度",
   "type": "module",
   "main": "./index.mjs",
   "exports": "./index.mjs",
@@ -16,6 +16,9 @@
   },
   "files": [
     "index.mjs",
+    "qr-daemon.mjs",
+    "qr.mjs",
+    "ima-local-free.mjs",
     "icon.png",
     "README.md",
     "README.zh-CN.md"
@@ -30,14 +33,17 @@
     "tencent"
   ],
   "license": "MIT",
-  "icon": "https://raw.githubusercontent.com/dongsujiang0205-coder/magpie-ima-auth/v0.3.0/icon.png",
+  "icon": "https://raw.githubusercontent.com/Johorion/magpie-ima-auth/main/icon.png",
   "author": "dongsujiang0205-coder",
-  "homepage": "https://github.com/dongsujiang0205-coder/magpie-ima-auth#readme",
+  "contributors": [
+    "Johorion"
+  ],
+  "homepage": "https://github.com/Johorion/magpie-ima-auth#readme",
   "bugs": {
-    "url": "https://github.com/dongsujiang0205-coder/magpie-ima-auth/issues"
+    "url": "https://github.com/Johorion/magpie-ima-auth/issues"
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/dongsujiang0205-coder/magpie-ima-auth.git"
+    "url": "git+https://github.com/Johorion/magpie-ima-auth.git"
   }
 }
