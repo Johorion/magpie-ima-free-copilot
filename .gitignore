@@ -1,0 +1,32 @@
+# Local working files. Nothing here belongs in a repository: it is either a
+# credential, a capture of somebody's traffic, or a probe that cannot run for
+# anyone else. `_local/` holds all of those, moved there rather than deleted.
+
+_local/
+probe-out/
+
+# credentials and captures, wherever they land
+scripts/desktop-cookie.txt
+scripts/capture*.json
+scripts/capture.log
+scripts/capture.err
+scripts/copilot-models.json
+scripts/paid-models.json
+*.cookie
+*.sse
+
+node_modules/
+npm-debug.log*
+.DS_Store
+Thumbs.db
+
+# a real cookie, if someone puts one in a file instead of the environment
+.env
+.env.*
+# ima 插件自己可能落在目录里的状态（正常都在 ~/.config/magpie 和
+# ~/.cache/magpie 下，这里再挡一层，防止误拷进来）
+plugin-auth.json
+login.json
+oauth-sessions.json
+ima-qr-state.json
+profiles.json

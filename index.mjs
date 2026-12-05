@@ -1,0 +1,2110 @@
+// OpenCode provider plugin for ima (腾讯 ima.copilot), the AI knowledge
+// workbench. magpie has no built-in for it, so the provider id is `ima` and
+// an agent set to `ima/<model>` talks to the models on the signed-in ima
+// account, against that account's own 算力.
+//
+// ima is not an OpenAI-compatible API and never will be one to this plugin —// three of its facts shape everything below:
+//
+//   1. **It is session-based and takes ONE question.** There is no messages
+//      array to send. A chat is opened first:
+//        POST /cgi-bin/session_logic/init_session
+//        {"env_info":{"interact_type":2,"robot_type":10000},"name":"…","msgs_limit":20}
+//        鈫?{"code":0,"session_id":…}   鈫?top level, NOT inside a data envelope
+//      then each turn is asked on its own:
+//        POST /cgi-bin/assistant/qa      (SSE)
+//        {"session_id","robot_type":10000,"question","question_type":2,
+//         "client_id":<uuid>,"model_info":{"model_type":N,"model_id":"official_N"}}
+//      So this plugin is a bridge: it keeps one ima session per agent
+//      conversation, flattens the client's messages into the one question ima
+//      takes, and turns ima's SSE back into chat.completion chunks. That is
+//      why tools are not supported —ima has no tool channel at all, and a
+//      prompt asking it to fake one produces garbage, not tool calls.
+//
+//   2. **Models are a (type, id) pair, not a name.** "deepseek-v4-flash" is
+//      model_type 3 and model_id "official_3"; nothing in the request is
+//      ever the name. MODELS below is the static table; the account's own
+//      list is read from /cgi-bin/model_manage/get_models when it answers.
+//
+//   3. **Business errors hide inside HTTP 200.** A failed sign-in is code 41,
+//      a kicked one 600001, a spent/blank session 5 or 51 —all inside the
+//      SSE body, with a 200 status. Only ever looking at the status code
+//      makes a dead account look alive, so the stream is read to its
+//      COMPLETED / INNER_EXCEPTION sentinel and that is what decides.
+//
+// Authentication is the browser's own cookie, sent as two headers —there is
+// no OAuth endpoint to point a browser at and poll, so there is no automatic
+// sign-in like WorkBuddy's:
+//
+//   x-ima-cookie: <the whole value, copied from the browser's own request>
+//   x-ima-bkn:    <djb2(IMA-TOKEN) & 0x7fffffff>
+//
+// The cookie must be the **x-ima-cookie header's** value, not a cookie jar
+// rebuilt from the browser's storage: ima's frontend puts fields in that
+// header that never appear in the cookie store, and a store-only rebuild is
+// answered with 600001 "服务繁忙". (whynpc9/opencli-plugin-ima documents
+// exactly that failure, and reads the store.)
+//
+// A cookie carries IMA-REFRESH-TOKEN, which renews at /auth_login/refresh
+// (7200s tokens). ima **rotates** it: a refresh spends the old one, so two
+// concurrent refreshes of one account leave the second holding a dead token
+// and every later request failing 600001. Hence the single-flight below.
+//
+// Protocol cross-checked against two independent implementations that agree:
+// chipchipss/buddyhub (Go, a running gateway) and whynpc9/opencli-plugin-ima
+// (Node). buddyhub's notes say its version was ported from ima2api.
+
+import { spawn, spawnSync } from "node:child_process"
+import { networkInterfaces } from "node:os"
+import { fileURLToPath } from "node:url"
+import { importLocalLogin, saveSeed, localClientStatus } from "./ima-local-free.mjs"
+
+/** 把免费档拿到的 access/refresh/uid 拼成插件内部用的 cookie 形状 */
+function toAuthCookieOf(state) {
+  return `IMA-TOKEN=${state.access}; IMA-REFRESH-TOKEN=${state.refresh}; IMA-UID=${state.uid}`
+}
+
+// 扫码登录的 HTTP 服务必须是常驻独立进程：`magpie plugin login` 是命令行进程，
+// authorize() 在它里面跑，命令一结束服务就没了，页面只会看到「会话已失效」。
+// 所以这里叫醒一个 detached 守护进程，插件只读它写下的结果。
+const QR_PORT = Number(process.env.IMA_QR_PORT ?? 4391)
+const QR_INTERNAL = `http://127.0.0.1:${QR_PORT}`
+// 二维码页要能在「扫码的那台手机」上打开，所以默认给本机局域网地址。
+// 之前这里写死成某台机器的固定 IP，搬到别的机器后二维码仍指向原机器，
+// 手机打得开也回调不回来。现在按网卡自动选，IMA_QR_PUBLIC 仍可覆盖。
+function detectLanAddress() {
+  try {
+    const nets = networkInterfaces()
+    const candidates = []
+    for (const list of Object.values(nets)) {
+      for (const net of list ?? []) {
+        if (net.family !== "IPv4" && net.family !== 4) continue
+        if (net.internal) continue
+        candidates.push(net.address)
+      }
+    }
+    // 优先常见内网段，避免选到 VPN / 虚拟网卡
+    const rank = (ip) =>
+      ip.startsWith("192.168.") ? 0 :
+      ip.startsWith("10.") ? 1 :
+      /^172\.(1[6-9]|2\d|3[01])\./.test(ip) ? 2 : 3
+    candidates.sort((a, b) => rank(a) - rank(b))
+    return candidates[0] ?? "127.0.0.1"
+  } catch {
+    return "127.0.0.1"
+  }
+}
+const QR_PUBLIC = String(
+  process.env.IMA_QR_PUBLIC ?? `http://${detectLanAddress()}:${QR_PORT}`
+).replace(/\/+$/, "")
+const QR_DAEMON = fileURLToPath(new URL("./qr-daemon.mjs", import.meta.url))
+
+let qrDaemonStarting = null
+
+/** 确保扫码守护进程在跑：端口能应答就当活着，否则 detached 起一个。 */
+async function ensureQrDaemon() {
+  const alive = async () => {
+    try {
+      const r = await fetch(`${QR_INTERNAL}/q/result`, { signal: AbortSignal.timeout(1500) })
+      return r.ok
+    } catch {
+      return false
+    }
+  }
+  if (await alive()) return true
+  if (qrDaemonStarting) return qrDaemonStarting
+  qrDaemonStarting = (async () => {
+    try {
+      const child = spawn(process.execPath, [QR_DAEMON], {
+        detached: true,
+        stdio: "ignore",
+        env: { ...process.env, IMA_QR_PORT: String(QR_PORT) },
+      })
+      child.unref()
+    } catch {
+      /* 起不来交给下面的探测判断 */
+    }
+    for (let i = 0; i < 20; i++) {
+      await new Promise((r) => setTimeout(r, 400))
+      if (await alive()) return true
+    }
+    return false
+  })()
+  try {
+    return await qrDaemonStarting
+  } finally {
+    qrDaemonStarting = null
+  }
+}
+
+/** 等守护进程写出比 since 更新的登录结果。 */
+async function waitQrDaemon(since, timeoutMs = 285000) {
+  const end = Date.now() + timeoutMs
+  while (Date.now() < end) {
+    try {
+      const r = await fetch(`${QR_INTERNAL}/q/result`, { signal: AbortSignal.timeout(4000) })
+      const j = await r.json()
+      if (j && j.cookie && Number(j.at) > since) return { ok: true, ...j }
+    } catch {
+      /* 守护进程可能刚重启，继续等 */
+    }
+    await new Promise((r) => setTimeout(r, 1200))
+  }
+  return { ok: false, error: "扫码超时（5 分钟），请重新点登录" }
+}
+import { randomBytes, randomUUID } from "node:crypto"
+
+// HOST is ima's base. IMA_HOST overrides it, which is what the tests point at
+// a fake ima with —the same trick trae's package uses for its own hosts.
+const HOST = String(process.env.IMA_HOST ?? "https://ima.qq.com").replace(/\/+$/, "")
+
+// 内联图标（package.json 里指向 GitHub raw，国内拉不到会退化成 generic）
+const ICON = "data:image/svg+xml;base64,PHN2ZyB2aWV3Qm94PSIwIDAgMjQgMjQiIGZpbGw9Im5vbmUiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyI+PGcgY2xpcC1wYXRoPSJ1cmwoIzpyMDotMykiPjxyZWN0IHg9IjIiIHk9IjIiIHdpZHRoPSIyMCIgaGVpZ2h0PSIyMCIgcng9IjMuMzMzMzMiIGZpbGw9IndoaXRlIj48L3JlY3Q+PGcgZmlsdGVyPSJ1cmwoIzpyMDotMCkiPjxjaXJjbGUgY3g9IjcuMDU4NTkiIGN5PSIxOS42MzY3IiByPSI4LjE4MzU5IiBmaWxsPSIjNERFRTlFIj48L2NpcmNsZT48L2c+PGcgZmlsdGVyPSJ1cmwoIzpyMDotMSkiPjxjaXJjbGUgY3g9IjIuMTc1NzgiIGN5PSI5Ljc1MzkxIiByPSI5LjkwMjM0IiBmaWxsPSIjRjZGN0ZBIj48L2NpcmNsZT48L2c+PGcgZmlsdGVyPSJ1cmwoIzpyMDotMikiPjxjaXJjbGUgY3g9IjE1LjI0MjIiIGN5PSIyNi4yMTg4IiByPSI5LjE0MDYyIiBmaWxsPSIjRDZFODA3Ij48L2NpcmNsZT48L2c+PGcgY2xpcC1wYXRoPSJ1cmwoIzpyMDotNCkiPjxwYXRoIGQ9Ik0yMC44NzM0IDcuNTEzODNDMjEuNzIxIDYuNzk1MTcgMjEuNTUzIDUuMTg3OTQgMjAuNTAyOCAzLjkyMDUxQzE5LjQ1MjUgMi42NTMwOSAxNy45MTMzIDIuMjExNzMgMTcuMDcwMSAyLjkzMDc5QzE2LjIyNjggMy42NDk4NCAxNi4zOTA1IDUuMjU2NjggMTcuNDQwNyA2LjUyNDExQzE4LjQ5MSA3Ljc5MTUzIDIwLjAyNTUgOC4yMzQ0NSAyMC44NzM0IDcuNTEzODNaIiBmaWxsPSJibGFjayI+PC9wYXRoPjxwYXRoIGQ9Ik0zLjEyNjMyIDcuNTEzODNDMi4yNzkxOSA2Ljc5NTE3IDIuNDQ2ODIgNS4xODc5NCAzLjQ5NzUzIDMuOTIwNTFDNC41NDgyNSAyLjY1MzA5IDYuMDg2MjIgMi4yMTE3MyA2LjkyOTg0IDIuOTMwNzlDNy43NzM0NiAzLjY0OTg0IDcuNjA5MzQgNS4yNTY2OCA2LjU1ODYzIDYuNTI0MTFDNS41MDc5MiA3Ljc5MTUzIDMuOTczODUgOC4yMzQ0NSAzLjEyNjMyIDcuNTEzODNaIiBmaWxsPSJibGFjayI+PC9wYXRoPjxwYXRoIGQ9Ik01Ljg5OTU5IDE0LjcyMTVDNS4wNTI3MiAxNC4wMDI0IDUuMjIwMyAxMi4zOTUgNi4yNzA2OSAxMS4xMjc4QzcuMzIxMDggOS44NjA2MSA4Ljg1ODU4IDkuNDE3NjQgOS43MDE5NCAxMC4xMzY0QzEwLjU0NTMgMTAuODU1MSAxMC4zODEyIDEyLjQ2MjYgOS4zMzEyMyAxMy43MzAxQzguMjgxMjMgMTQuOTk3NyA2Ljc0Njg2IDE1LjQ0MDMgNS44OTk1OSAxNC43MjE1WiIgZmlsbD0iYmxhY2siPjwvcGF0aD48cGF0aCBkPSJNMTQuNjY3MSAxMy43MzAxQzEzLjYxNzEgMTIuNDYyMiAxMy40NDk1IDEwLjg1NDcgMTQuMjk2NCAxMC4xMzY0QzE1LjE0MzIgOS40MTgwMyAxNi42NzkyIDkuODU5ODIgMTcuNzI3NiAxMS4xMjc4QzE4Ljc3NiAxMi4zOTU4IDE4Ljk0NTYgMTQuMDAyOCAxOC4wOTg3IDE0LjcyMTVDMTcuMjUxOCAxNS40NDAzIDE1LjcxMzUgMTQuOTkzOCAxNC42NjcxIDEzLjczMDFaIiBmaWxsPSJibGFjayI+PC9wYXRoPjxwYXRoIGQ9Ik0xMS45OTgzIDE1LjEwOTVDMTIuNzMyNyAxNS4xMDk1IDEzLjMyNjQgMTQuNzQxNiAxMy4zMjY0IDE0LjI4OTJDMTMuMzI2NCAxMy44MzY5IDEyLjczMjcgMTMuNDY4OSAxMS45OTgzIDEzLjQ2ODlDMTEuMjYzOSAxMy40Njg5IDEwLjY3MDIgMTMuODM2OSAxMC42NzAyIDE0LjI4OTJDMTAuNjcwMiAxNC43NDE2IDExLjI2MzkgMTUuMTA5NSAxMS45OTgzIDE1LjEwOTVaIiBmaWxsPSJibGFjayI+PC9wYXRoPjwvZz48L2c+PGRlZnM+PGZpbHRlciBpZD0iOnIwOi0wIiB4PSItOC45Mzc1IiB5PSIzLjY0MDYzIiB3aWR0aD0iMzEuOTkyMiIgaGVpZ2h0PSIzMS45OTIyIiBmaWx0ZXJVbml0cz0idXNlclNwYWNlT25Vc2UiIGNvbG9yLWludGVycG9sYXRpb24tZmlsdGVycz0ic1JHQiI+PGZlRmxvb2QgZmxvb2Qtb3BhY2l0eT0iMCIgcmVzdWx0PSJCYWNrZ3JvdW5kSW1hZ2VGaXgiPjwvZmVGbG9vZD48ZmVCbGVuZCBtb2RlPSJub3JtYWwiIGluPSJTb3VyY2VHcmFwaGljIiBpbjI9IkJhY2tncm91bmRJbWFnZUZpeCIgcmVzdWx0PSJzaGFwZSI+PC9mZUJsZW5kPjxmZUdhdXNzaWFuQmx1ciBzdGREZXZpYXRpb249IjMuOTA2MjUiIHJlc3VsdD0iZWZmZWN0MV9mb3JlZ3JvdW5kQmx1cl80NzI1XzYxMzQzIj48L2ZlR2F1c3NpYW5CbHVyPjwvZmlsdGVyPjxmaWx0ZXIgaWQ9IjpyMDotMSIgeD0iLTExLjYzMjgiIHk9Ii00LjA1NDY5IiB3aWR0aD0iMjcuNjE3MiIgaGVpZ2h0PSIyNy42MTcyIiBmaWx0ZXJVbml0cz0idXNlclNwYWNlT25Vc2UiIGNvbG9yLWludGVycG9sYXRpb24tZmlsdGVycz0ic1JHQiI+PGZlRmxvb2QgZmxvb2Qtb3BhY2l0eT0iMCIgcmVzdWx0PSJCYWNrZ3JvdW5kSW1hZ2VGaXgiPjwvZmVGbG9vZD48ZmVCbGVuZCBtb2RlPSJub3JtYWwiIGluPSJTb3VyY2VHcmFwaGljIiBpbjI9IkJhY2tncm91bmRJbWFnZUZpeCIgcmVzdWx0PSJzaGFwZSI+PC9mZUJsZW5kPjxmZUdhdXNzaWFuQmx1ciBzdGREZXZpYXRpb249IjEuOTUzMTIiIHJlc3VsdD0iZWZmZWN0MV9mb3JlZ3JvdW5kQmx1cl80NzI1XzYxMzQzIj48L2ZlR2F1c3NpYW5CbHVyPjwvZmlsdGVyPjxmaWx0ZXIgaWQ9IjpyMDotMiIgeD0iLTEuNzEwOTQiIHk9IjkuMjY1NjMiIHdpZHRoPSIzMy45MDYyIiBoZWlnaHQ9IjMzLjkwNjIiIGZpbHRlclVuaXRzPSJ1c2VyU3BhY2VPblVzZSIgY29sb3ItaW50ZXJwb2xhdGlvbi1maWx0ZXJzPSJzUkdCIj48ZmVGbG9vZCBmbG9vZC1vcGFjaXR5PSIwIiByZXN1bHQ9IkJhY2tncm91bmRJbWFnZUZpeCI+PC9mZUZsb29kPjxmZUJsZW5kIG1vZGU9Im5vcm1hbCIgaW49IlNvdXJjZUdyYXBoaWMiIGluMj0iQmFja2dyb3VuZEltYWdlRml4IiByZXN1bHQ9InNoYXBlIj48L2ZlQmxlbmQ+PGZlR2F1c3NpYW5CbHVyIHN0ZERldmlhdGlvbj0iMy45MDYyNSIgcmVzdWx0PSJlZmZlY3QxX2ZvcmVncm91bmRCbHVyXzQ3MjVfNjEzNDMiPjwvZmVHYXVzc2lhbkJsdXI+PC9maWx0ZXI+PGNsaXBQYXRoIGlkPSI6cjA6LTMiPjxyZWN0IHg9IjIiIHk9IjIiIHdpZHRoPSIyMCIgaGVpZ2h0PSIyMCIgcng9IjMuMzMzMzMiIGZpbGw9IndoaXRlIj48L3JlY3Q+PC9jbGlwUGF0aD48Y2xpcFBhdGggaWQ9IjpyMDotNCI+PHJlY3Qgd2lkdGg9IjIwIiBoZWlnaHQ9IjEzLjgyODEiIGZpbGw9IndoaXRlIiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgyIDIpIj48L3JlY3Q+PC9jbGlwUGF0aD48L2RlZnM+PC9zdmc+"
+const API = HOST + "/cgi-bin"
+const INIT_SESSION = HOST + "/cgi-bin/session_logic/init_session"
+const QA = HOST + "/cgi-bin/assistant/qa"
+const REFRESH = HOST + "/auth_login/refresh"
+const MODELS_PATH = HOST + "/cgi-bin/model_manage/get_models"
+// 算力流水：tab=1 支出、tab=2 收入（含「每日登录福利」）
+const HISTORY_PATH = HOST + "/cgi-bin/token_manager/get_history"
+// 活动日历与签到：上游 1.0.1 在 2026-12-07 用真实账号探到的两个端点
+const ACTIVITY_INFO_PATH = HOST + "/cgi-bin/daily_login_activity/get_activity_info"
+const ACTIVITY_CHECKIN_PATH = HOST + "/cgi-bin/daily_login_activity/check_in"
+// 服务端实测：GetHistoryReq.PageSize 上限 20，超过直接报错（code 51）
+const HISTORY_MAX_PAGE_SIZE = 20
+// 活动日历缓存 5 分钟；签到冷却 30 分钟，失败窗口不重复打上游
+const ACTIVITY_TTL = 5 * 60 * 1000
+const CLAIM_COOLDOWN = 30 * 60 * 1000
+
+const NPM = "@ai-sdk/openai-compatible"
+
+// MSGS_LIMIT is what the frontend asks for, and what both third-party
+// implementations treat as ima's cap. Measured against a real account it is
+// not enforced: a session asked with msgs_limit 20 took 13 turns (26
+// messages) without complaint. So this plugin does NOT rotate at it —an
+// agent conversation is longer than that, and rotating early throws away
+// real context. The code 5 / 51 recovery below is what handles a session
+// ima does decide is finished; ROTATE_AT is only a backstop well past the
+// documented cap, so a session that ages out is replaced before, not after,
+// it is discovered dead.
+const MSGS_LIMIT = 20
+const ROTATE_AT = 60 // messages; far past the cap, and never reached in practice
+// CARRY is how many earlier turns ride along in the first question of a
+// replacement session, so a long conversation doesn't go blank at the cap.
+const CARRY = 4
+// TTL is how long a session is reused, in ms. Beyond it a new one is opened,
+// as the frontend does; an idle session also expires server-side, and one
+// that expired is answered with a code that only a fresh session fixes.
+const TTL = 30 * 60 * 1000
+// TOKEN_TTL is ima's token life in seconds, used only when a renewal doesn't
+// say its own.
+const TOKEN_TTL = 7200
+// SKEW is how long before a token's end a renewal runs, in ms.
+const SKEW = 10 * 60 * 1000
+
+// ROBOT is which of ima's two chats a model belongs to. The two share the
+// endpoint and differ in three request fields, all measured against a real
+// account:
+//
+//                     knowledge base      copilot
+//   robot_type         10000               15
+//   command_info       {question_info:{}}  {type:2000, copilot_qa_info:{}}
+//   model_info         official_3          official_paid_ep-i2azx8ko
+//                      (type 3)            (type 110000 = OfficialPaid)
+//
+// and in the catalogue: model_manage/get_models answers with a different list
+// entirely depending on `scene`. Sent {} it gives the knowledge base's four
+// official models plus the account's custom ones; sent {"scene":1} it gives
+// copilot's twelve, each carrying its 算力倍率. Neither is a superset of the
+// other and the custom models appear in both, so the plugin asks for both.
+const ROBOT = { KB: 10000, COPILOT: 15 }
+const SCENE = { KB: {}, COPILOT: { scene: 1 } }
+// COPILOT_PREFIX namespaces the two catalogues, because the same model is a
+// different ima model in each: Hy3 is official_0 in the knowledge base (free
+// Q&A) and official_paid_hy3 in copilot (charged at 算力 ×0.2). The custom
+// models are listed once, bare, because they are the same model in both and
+// answer on either robot.
+const COPILOT_PREFIX = "copilot/"
+// FREE_PREFIX 标出知识库那批不扣算力的模型，列表里按前缀就能分开看。
+const FREE_PREFIX = "free/"
+
+// MODELS is the static list, [id, name, context, type, model_id, thinking].
+// Every row here was read off a real account's /cgi-bin/model_manage/get_models
+// and every (type, id) pair was called and answered —not copied from another
+// implementation's table, which had two of them wrong.
+//
+// The account's own list replaces this once signed in, so a model ima adds
+// later still appears; this is what an agent can be set to before that.
+//
+// Note GLM-5.3-Flash at type 3000. An earlier draft of this table called
+// official_3000 "GLM-5.2", which is what the other implementations call it;
+// ima itself says GLM-5.3-Flash, and the name is what the user sees.
+const MODELS = [
+  ["deepseek-v4-flash", "DeepSeek-V4-Flash", 1000000, 3, "official_3", false],
+  ["deepseek-v4-flash-think", "DeepSeek-V4-Flash (think)", 1000000, 1, "official_1", true],
+  ["hy4-preview", "Hy4 preview", 192000, 1001, "official_1001", false],
+  ["hy4-preview-think", "Hy4 preview (think)", 192000, 1002, "official_1002", true],
+  ["hy3", "Hy3", 192000, 0, "official_0", false],
+  ["hy3-think", "Hy3 (think)", 192000, 2, "official_2", true],
+  ["glm-5.3-flash", "GLM-5.3-Flash", 1000000, 3000, "official_3000", false],
+  ["glm-5.3-flash-think", "GLM-5.3-Flash (think)", 1000000, 3001, "official_3001", true],
+]
+
+// DEFAULT is what a model this plugin doesn't know is answered with. ima has
+// no "auto" in its API (the frontend's Auto is a client-side switch over the
+// same six), so this is a real model: DeepSeek-V4-Flash.
+const DEFAULT = MODELS[0]
+
+// AUTH_CODES are the codes that say the sign-in itself is the problem, as
+// opposed to the session. 41 is a login past its end, 600001 a session ima
+// has refused (also its catch-all "服务繁忙"), 5 and 51 an invalid session.
+const AUTH_CODES = new Set([41, 600001])
+// SESSION_CODES say the session itself is spent or was never good: rebuild it
+// and ask again on the new one. Separate from AUTH_CODES because the fix is a
+// new session, not a new sign-in.
+const SESSION_CODES = new Set([5, 51])
+
+// CONTROL_EVENTS end an ima stream. ERROR among them means it ended in
+// failure, which the caller retries against a new session.
+const CONTROL_EVENTS = new Set(["COMPLETED", "CLOSE", "INNER_EXCEPTION", "ERROR", "FAILED"])
+
+// TEXT_KEYS are the fields a text event's text has been spelled, across the
+// versions this has met. ima's body text is not at the event's top level: a
+// STRUCTURED_BLOCK carries {"Type":"blockMessage","Data":{"text_message":{"Text":…}}}.
+// Reading only the top level finds nothing, which looks like "ima answered
+// with an empty string" rather than the field being nested.
+const TEXT_KEYS = ["Text", "text", "Content", "content", "Delta", "delta", "Msg", "msg", "reply", "Reply", "answer", "Answer"]
+
+// ---- ima's little pieces -------------------------------------------------------
+
+// bkn is x-ima-bkn: the djb2 variant ima's own clients send, which is not
+// the token in any readable form but is derived from it, so it has to be
+// computed per request and can never be copied from a browser as a constant.
+function bkn(token) {
+  let h = 5381
+  const t = String(token ?? "")
+  for (let i = 0; i < t.length; i++) h += (h << 5) + t.charCodeAt(i)
+  return String(h & 0x7fffffff)
+}
+
+// cookieField is one field of the x-ima-cookie header.
+function cookieField(cookie, key) {
+  for (const part of String(cookie ?? "").split(";")) {
+    const i = part.indexOf("=")
+    if (i > 0 && part.slice(0, i).trim() === key) return part.slice(i + 1).trim()
+  }
+  return ""
+}
+
+// extractImaCookie pulls the x-ima-cookie value out of whatever the user pasted.
+//
+// ima's tokens are HttpOnly, so document.cookie cannot see them and no
+// bookmarklet can either — the only place the real value exists is the outgoing
+// request. The easiest way to get it out of the browser is DevTools → Network →
+// right-click the /cgi-bin/assistant/qa request → Copy → Copy as cURL, which
+// carries the header verbatim. Accepting that shape (plus HAR/JSON exports and
+// the plain header line) saves the user from hand-picking one line out of a
+// request dump.
+function extractImaCookie(raw) {
+  const text = String(raw ?? "")
+  // Windows Chrome escapes quotes in "Copy as cURL" as ^"
+  const normalised = text.replace(/\^"/g, '"')
+
+  // ① cURL: -H 'x-ima-cookie: …'  /  --header "x-ima-cookie: …"
+  {
+    const re = /(?:-H|--header)\s+['"]\s*x-ima-cookie\s*:\s*([^'"]+)['"]/gi
+    let m
+    while ((m = re.exec(normalised))) {
+      const v = m[1].trim()
+      if (/IMA-TOKEN=/.test(v)) return v
+    }
+  }
+
+  // ② HAR / JSON: "x-ima-cookie":"…"
+  {
+    const m = /"x-ima-cookie"\s*:\s*"((?:[^"\\]|\\.)*)"/i.exec(text)
+    if (m) {
+      const v = m[1].replace(/\\"/g, '"').replace(/\\\\/g, "\\").trim()
+      if (/IMA-TOKEN=/.test(v)) return v
+    }
+  }
+
+  // ③ HAR entries: {"name":"x-ima-cookie","value":"…"}
+  {
+    const m = /"name"\s*:\s*"x-ima-cookie"\s*,\s*"value"\s*:\s*"((?:[^"\\]|\\.)*)"/i.exec(text)
+    if (m) {
+      const v = m[1].replace(/\\"/g, '"').replace(/\\\\/g, "\\").trim()
+      if (/IMA-TOKEN=/.test(v)) return v
+    }
+  }
+
+  // ④ 整行 `x-ima-cookie: …`
+  {
+    const named = text
+      .split(/\r?\n/)
+      .map((l) => /^\s*x-ima-cookie\s*:\s*(.+)$/i.exec(l))
+      .find(Boolean)
+    if (named) return named[1].trim()
+  }
+
+  // ⑤ 裸值
+  return text.replace(/^\s*x-ima-cookie\s*:\s*/i, "").trim()
+}
+
+// withToken is the cookie with its IMA-TOKEN replaced (a renewal's), which is
+// the only field a renewal changes.
+function withToken(cookie, token) {
+  const c = String(cookie ?? "")
+  if (/IMA-TOKEN=/.test(c)) return c.replace(/IMA-TOKEN=[^;]*/, "IMA-TOKEN=" + token)
+  return c + "; IMA-TOKEN=" + token
+}
+
+// headers are the ones ima's own client sends. User-Agent is ima's Android
+// client's (okhttp), which is what the accepted value on this endpoint is;
+// there is no browser UA that is accepted.
+function headers(a, extra = {}) {
+  const cookie = a.cookie ?? ""
+  return {
+    "Content-Type": "application/json; charset=utf-8",
+    "from_browser_ima": "1",
+    "x-ima-cookie": cookie,
+    "x-ima-bkn": bkn(cookieField(cookie, "IMA-TOKEN")),
+    Referer: HOST,
+    Origin: HOST,
+    "User-Agent": "okhttp/4.12.0",
+    ...extra,
+  }
+}
+
+// post is one JSON POST to ima. ima answers HTTP 200 with {code, msg, data}
+// even for a failure, so the envelope is checked here and the code kept on
+// the error for the caller's decisions.
+async function post(url, body, a, { timeout = 30_000, accept = "application/json" } = {}) {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: headers(a, { Accept: accept }),
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(timeout),
+  })
+  const text = await res.text()
+  let env
+  try {
+    env = JSON.parse(text)
+  } catch {
+    env = null
+  }
+  if (!res.ok) {
+    // a refused sign-in is an HTTP 401 *and* a code in the envelope; which of
+    // the two to judge it by decides whether the caller renews and retries or
+    // just reports, so both are carried
+    const code = Number(env?.code ?? env?.Code ?? 0) || res.status
+    throw new IMAError(code, `ima: HTTP ${res.status} ${env?.msg || env?.Msg || truncate(text)}`, res.status)
+  }
+  if (!env || typeof env !== "object") throw new IMAError(0, `ima: ${truncate(text) || "an answer that isn't JSON"}`, res.status)
+  const code = Number(env.code ?? env.Code ?? 0)
+  if (code !== 0) throw new IMAError(code, `ima: ${env.msg || env.Msg || "code " + code} (${code})`, res.status)
+  return env
+}
+
+class IMAError extends Error {
+  constructor(code, message, status) {
+    super(message)
+    this.code = code
+    this.status = status
+    this.auth = AUTH_CODES.has(Number(code)) || status === 401 || status === 403
+    this.session = SESSION_CODES.has(Number(code)) || this.auth
+  }
+}
+
+const truncate = (s) => String(s ?? "").replace(/\s+/g, " ").slice(0, 200)
+
+// ---- the sign-in as kept -------------------------------------------------------
+
+// toAuth is a cookie sign-in as OpenCode keeps an OAuth one: the token as
+// access, the renewal as refresh, the account. The whole cookie rides along
+// in `cookie`, because ima needs several of its fields at once and there is
+// no way to name them in OpenCode's auth shape.
+function toAuth(cookie, extra = {}) {
+  const token = cookieField(cookie, "IMA-TOKEN")
+  const uid = cookieField(cookie, "IMA-UID")
+  return {
+    type: "oauth",
+    access: token,
+    refresh: cookieField(cookie, "IMA-REFRESH-TOKEN"),
+    cookie,
+    uid,
+    accountId: extra.name || uid,
+    expires: Date.now() + TOKEN_TTL * 1000,
+    ...extra,
+  }
+}
+
+// fromAuth is a stored sign-in as the requests below use it. `source` is not
+// carried on: a sign-in saved by an earlier version of this plugin, through the
+// ima-desktop method, is an ordinary cookie sign-in now and is read as one.
+// fromAuth is a stored sign-in as the requests below use it. It carries
+// `expires` because that is the only thing that decides whether a renewal is
+// due: magpie's own record has the field, and dropping it here made `stale()`
+// permanently false, so the token quietly died after its two hours and the user
+// was asked to paste the cookie again.
+function fromAuth(auth) {
+  if (auth?.type !== "oauth") return null
+  const cookie = auth.cookie || `IMA-TOKEN=${auth.access}; IMA-REFRESH-TOKEN=${auth.refresh}; IMA-UID=${auth.uid}`
+  if (!cookieField(cookie, "IMA-TOKEN")) return null
+  return {
+    cookie,
+    uid: auth.uid || cookieField(cookie, "IMA-UID"),
+    refresh: auth.refresh || cookieField(cookie, "IMA-REFRESH-TOKEN"),
+    // magpie stores the token's end; a sign-in with none is treated as already
+    // due, because a record without one cannot be renewed on a schedule and
+    // waiting for the next request to fail is how this ends up asking for the
+    // cookie every two hours
+    expires: Number(auth.expires) || 0,
+    // when this process last renewed it, for the timer that covers a record
+    // with no `expires`
+    renewedAt: Number(auth.renewedAt) || 0,
+  }
+}
+
+// stale is a sign-in whose token is within SKEW of its end.
+//
+// A record with no `expires` is treated as due, not as fresh: there is no
+// schedule to renew on, so the alternative is to use the token until ima
+// refuses it, which is exactly how the user ends up pasting a cookie every two
+// hours. ima's tokens last two hours, so renewing on a record that cannot say
+// when it ends costs one refresh per call, which /auth_login/refresh answers
+// in well under a second — and the single-flight below keeps concurrent callers
+// from spending the same refresh token.
+function stale(a) {
+  if (!a.expires) return true
+  return Date.now() >= a.expires - SKEW
+}
+
+// renewing is each renewal in flight, by account and refresh token, so two
+// requests never spend the same one. ima rotates refresh tokens: the second
+// refresh of a pair is answered with a dead token, and every request after
+// it fails 600001 until the account is pasted again. This is not an
+// optimisation, it is a correctness requirement.
+const renewing = new Map()
+
+// renew spends a's refresh token, once, and answers the account it made:
+// the same shape account() answers, so whoever renews can go straight on to
+// asking without translating it back.
+async function renew(a, save) {
+  if (!a.refresh) throw new Error("this ima account has no refresh token; sign in again")
+  const key = a.uid + "\n" + a.refresh
+  let r = renewing.get(key)
+  if (!r) {
+    r = (async () => {
+      const env = await post(REFRESH, { refresh_token: a.refresh, user_id: a.uid, registration_id: "" }, a)
+      const token = env.token || env.Token
+      if (!token) throw new IMAError(0, "ima: renewal gave no token", 200)
+      const valid = Number(env.token_valid_time ?? env.TokenValidTime ?? 0) || TOKEN_TTL
+      const next = {
+        access: token,
+        cookie: withToken(a.cookie, token),
+        uid: a.uid,
+        refresh: a.refresh,
+        expires: Date.now() + valid * 1000,
+        // saved back so the timer in refreshed() has something to count from
+        // even when the record carries no `expires`
+        renewedAt: Date.now(),
+      }
+      await save?.(next)
+      return next
+    })().finally(() => renewing.delete(key))
+    renewing.set(key, r)
+  }
+  return r
+}
+
+// fresh is an account whose token isn't about to end: renewed (and saved)
+// when it is. A renewal that fails leaves the existing token in use while it
+// lasts rather than breaking a working session, and says so once per account
+// rather than on every request for the rest of the hour.
+const warned = new Set()
+
+async function fresh(a, save) {
+  if (!stale(a)) return a
+  try {
+    return await renew(a, save)
+  } catch (e) {
+    const id = a.uid || "?"
+    // only give up when the token is genuinely known to be past its end. A
+    // record with no `expires` has not been proven dead — the renewal failing
+    // is not the same as the token being expired, and reporting the latter
+    // would tell a user with a perfectly good sign-in to paste again.
+    if (a.expires && Date.now() >= a.expires) {
+      warned.add(id)
+      throw new Error(`ima's sign-in has ended and could not be renewed (${e?.message ?? e}); sign in again`)
+    }
+    if (!warned.has(id)) {
+      warned.add(id)
+      console.warn(`[ima] token renewal failed (${e?.message ?? e}); using the current token until it ends`)
+    }
+    return a
+  }
+}
+
+// RENEW_EVERY is how often a sign-in is renewed when the record does not say
+// when its token ends. ima's tokens last two hours; renewing hourly leaves
+// room for a failed attempt without the sign-in going stale in the meantime.
+const RENEW_EVERY = 60 * 60 * 1000
+
+// renewed is what magpie's auth.refresh hook calls to keep a sign-in alive.
+// It returns only the fields that changed, which is what magpie saves back.
+//
+// The previous version asked `stale()` about a freshly-built object rather than
+// the sign-in, so it read `auth.expires` on its own — which magpie does store,
+// but the check was skipped entirely whenever that field was absent, and the
+// result was a plugin that used its token until ima refused it and then asked
+// the user to paste the cookie again. It renews on a schedule instead.
+async function refreshed(auth) {
+  const a = fromAuth(auth)
+  if (!a) return undefined
+
+  const expires = Number(auth.expires) || 0
+  // with an end known, renew ahead of it; without one, renew on a timer so the
+  // two-hour token is replaced while it still works
+  const due = expires ? Date.now() >= expires - SKEW : Date.now() >= (a.renewedAt ?? 0) + RENEW_EVERY
+
+  if (!due) return undefined
+  // an account with no refresh token cannot renew itself, and saying so once is
+  // better than throwing on every call
+  if (!a.refresh) {
+    if (!warned.has(a.uid || "?")) {
+      warned.add(a.uid || "?")
+      console.warn("[ima] no refresh token in the stored sign-in; paste the cookie again to keep it alive")
+    }
+    return undefined
+  }
+
+  let next
+  try {
+    next = await renew(a)
+  } catch (e) {
+    // a renewal that fails is not a reason to throw here: magpie treats a throw
+    // from refresh as a hard failure, and the existing token may still work for
+    // a while. Report nothing and let the next call try again.
+    console.warn(`[ima] token renewal failed (${e?.message ?? e}); will retry`)
+    return undefined
+  }
+
+  const out = {}
+  for (const k of ["access", "refresh", "cookie", "expires", "renewedAt"]) {
+    if (next[k] !== undefined && next[k] !== auth[k]) out[k] = next[k]
+  }
+  return Object.keys(out).length ? out : undefined
+}
+
+// ---- 算力 balance and the daily login reward ----------------------------------
+
+// 算力 is ima's unit of compute, and get_balance is plain (no crypto, no
+// encryption channel — unlike the two chats). Its numbers sit at the top level
+// of the envelope rather than under `data`:
+//
+//   balance "279"  display_amount "279.4"  display_activity_amount "279.4"
+//   display_paid_amount "0"  real_balance "0"  balance_infos []
+//
+// display_amount is the one to show; balance is the same figure truncated, kept
+// alongside for a consumer that wants a bare integer.
+async function readBalance(a) {
+  const env = await post(API + "/token_manager/get_balance", {}, a)
+  const num = (v) => {
+    const n = Number(v)
+    return Number.isFinite(n) ? n : undefined
+  }
+  const display = num(env.display_amount)
+  const truncated = num(env.balance)
+  if (display === undefined && truncated === undefined) {
+    throw new Error("ima: the balance answer carried no number")
+  }
+  return {
+    unit: "算力",
+    balance: display ?? truncated,
+    truncated,
+    activity: num(env.display_activity_amount),
+    paid: num(env.display_paid_amount),
+    cash: num(env.real_balance),
+  }
+}
+
+// ---- sessions ------------------------------------------------------------------
+
+// sessions is the open ima sessions, by account and conversation. An agent's
+// one conversation is ima's one session; without this every turn would be a
+// new session and ima would see a user who asks each question as if for the
+// first time.
+const sessions = new Map()
+
+// sessionKey includes the robot: a session opened by the knowledge base robot
+// is not a session the copilot robot will answer on (and the reverse), so
+// sharing one cache key between them makes a conversation that changes model
+// mid-way fail with a session error that looks like a dead account.
+const sessionKey = (a, conv, robot) => (a.uid || "anonymous") + "\n" + robot + "\n" + conv
+
+function getSession(a, conv, robot = ROBOT.KB) {
+  const k = sessionKey(a, conv, robot)
+  const e = sessions.get(k)
+  if (!e) return null
+  if (Date.now() - e.at > TTL) {
+    sessions.delete(k)
+    return null
+  }
+  e.at = Date.now()
+  return e
+}
+
+function putSession(a, conv, entry, robot = ROBOT.KB) {
+  const k = sessionKey(a, conv, robot)
+  sessions.set(k, { ...entry, at: Date.now() })
+  // a bounded cache: a plugin process outlives many conversations, and each
+  // entry is small but not nothing
+  if (sessions.size > 256) {
+    const oldest = [...sessions.entries()].sort((x, y) => x[1].at - y[1].at)[0]
+    if (oldest) sessions.delete(oldest[0])
+  }
+}
+
+function dropSession(a, conv, robot = ROBOT.KB) {
+  sessions.delete(sessionKey(a, conv, robot))
+}
+
+// initSession opens an ima session. The session_id is at the TOP level of the
+// answer, not inside a data envelope as every other ima endpoint wraps its
+// own — reading it out of `data` loses it, and the failure is the maddening
+// "ima returned code 0 but no session_id" with a perfectly good sign-in.
+//
+// robot_type is the chat's, not a constant: 10000 is the knowledge base's Q&A
+// robot and 15 is copilot's. A session opened by one is not a session the
+// other will answer on, so the model carries it and the session cache is keyed
+// by it (see sessionKey).
+async function initSession(a, name, robot = ROBOT.KB) {
+  const env = await post(INIT_SESSION, { env_info: { interact_type: 2, robot_type: robot }, name: title(name), msgs_limit: MSGS_LIMIT }, a)
+  const id = env.session_id || env.sessionId || env.data?.session_id
+  if (!id) throw new IMAError(0, "ima: init_session returned no session_id", 200)
+  return id
+}
+
+const title = (s) => {
+  const t = String(s ?? "").trim()
+  if (!t) return "新对话"
+  // ima cuts a session's name at 50 characters, and does it on the string the
+  // frontend sends rather than on a rune count
+  return [...t].slice(0, 50).join("")
+}
+
+// ---- the client's chat, as ima takes it ----------------------------------------
+
+// partText is a message's text: the string itself, or its parts joined. An
+// image or an audio part becomes a marker rather than nothing —ima takes no
+// images, and a message whose text silently loses its figure reads to the
+// model as a question about nothing.
+function partText(content) {
+  if (typeof content === "string") return content
+  if (!Array.isArray(content)) return content == null ? "" : String(content)
+  return content
+    .map((p) => {
+      if (typeof p === "string") return p
+      if (p?.type === "text" || p?.type === "input_text") return p.text ?? ""
+      if (p?.type === "image_url" || p?.type === "image") return "[an image, which this model can't see]"
+      return ""
+    })
+    .filter(Boolean)
+    .join("\n")
+}
+
+// systemText is everything in the chat that is an instruction rather than a
+// turn: system and developer messages. ima has no system role, so this
+// becomes part of the question.
+function systemText(chat) {
+  return (Array.isArray(chat?.messages) ? chat.messages : [])
+    .filter((m) => m?.role === "system" || m?.role === "developer")
+    .map((m) => partText(m?.content))
+    .filter(Boolean)
+    .join("\n\n")
+}
+
+// lastUserText is the question: the chat's final user message. A message that
+// only carries a tool result is not one —a client replaying a conversation
+// puts the result after the assistant's call, and treating it as the new
+// question asks ima to act on it.
+function lastUserText(chat) {
+  const msgs = Array.isArray(chat?.messages) ? chat.messages : []
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m = msgs[i]
+    if (m?.role !== "user") continue
+    const text = partText(m?.content).trim()
+    if (text) return text
+  }
+  return ""
+}
+
+// transcript is the earlier turns a replacement session is opened with, so a
+// conversation that has outgrown MSGS_LIMIT keeps what it said.
+function transcript(entry) {
+  const turns = (entry?.turns ?? []).slice(-CARRY)
+  if (!turns.length) return ""
+  return (
+    "Here is the earlier part of this conversation, for context:\n\n" +
+    turns.map((t) => `User: ${t.q}\nima: ${t.a || "(no answer recorded)"}`).join("\n\n") +
+    "\n\nNow the new question."
+  )
+}
+
+// ---- ima's stream ---------------------------------------------------------------
+
+// readSSE walks an ima SSE stream, handing each event to onEvent. ima's
+// data: lines are not guaranteed to be valid JSON (a chunk can arrive cut),
+// so a parse failure is passed on as-is and eventText does what it can.
+async function readSSE(res, onEvent) {
+  const reader = res.body?.getReader()
+  if (!reader) throw new IMAError(0, "ima: the answer has no body", 200)
+  const dec = new TextDecoder()
+  let buf = ""
+  let event = ""
+  let data = []
+  const flush = () => {
+    if (!event && !data.length) return
+    const raw = data.join("\n")
+    const name = event
+    event = ""
+    data = []
+    onEvent(name, raw)
+  }
+  try {
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buf += dec.decode(value, { stream: true })
+      let i
+      while ((i = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, i).replace(/\r$/, "")
+        buf = buf.slice(i + 1)
+        if (!line) flush()
+        else if (line.startsWith(":")) continue
+        else if (line.startsWith("event:")) {
+          flush()
+          event = line.slice(6).trim()
+        } else if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""))
+      }
+    }
+    buf += dec.decode()
+    if (buf.startsWith("data:")) data.push(buf.slice(5).replace(/^ /, ""))
+    flush()
+  } finally {
+    // the client hanging up (a tool call made elsewhere, a cancelled turn)
+    // closes this mid-read: let ima's connection go, or the next ask reuses a
+    // socket the server has already dropped
+    reader.cancel().catch(() => {})
+  }
+}
+
+// eventText is an event's answer text, or "" for one that carries none. The
+// body text lives two levels down, inside Data and Data.text_message, and the
+// field name has moved between versions; each candidate object is searched in
+// turn.
+//
+// An array is never one of these: SUGGEST_QUESTION's data is a list of
+// suggestions whose objects each have a Text, and looking for Text on the
+// array itself finds nothing —which is the right answer, but by accident
+// rather than by decision, so it is decided here.
+function eventText(name, raw) {
+  const doc = eventObject(raw)
+  if (!doc) return ""
+  const candidates = [doc]
+  const data = doc.Data ?? doc.data
+  if (isObject(data)) {
+    candidates.push(data)
+    const tm = data.text_message ?? data.textMessage
+    if (isObject(tm)) candidates.push(tm)
+  }
+  return firstText(candidates)
+}
+
+// eventThinking is an event's reasoning, or "". ima sends it as its own block:
+// {"Type":"blockThinking","Data":{"thinking_message":{"Message":"—}}}, also a
+// delta stream, but under Message where the answer uses Text. It goes to
+// reasoning_content rather than into the answer: an agent that shows thinking
+// shows it, and one that doesn't is unaffected.
+//
+// The last thinking event of a block carries Status 2 with a Tips string and
+// no Message —a marker, not text, so it reads as empty.
+function eventThinking(name, raw) {
+  const doc = eventObject(raw)
+  if (!doc) return ""
+  const data = doc.Data ?? doc.data
+  if (!isObject(data)) return ""
+  const tm = data.thinking_message ?? data.thinkingMessage
+  if (!isObject(tm)) return ""
+  return typeof tm.Message === "string" ? tm.Message : ""
+}
+
+// eventObject is an event's data, parsed, with a truncated line repaired.
+function eventObject(raw) {
+  if (!raw) return null
+  let doc
+  try {
+    doc = JSON.parse(raw)
+  } catch {
+    doc = repair(raw)
+  }
+  return isObject(doc) ? doc : null
+}
+
+const isObject = (v) => !!v && typeof v === "object" && !Array.isArray(v)
+
+function firstText(candidates) {
+  for (const cand of candidates) {
+    for (const key of TEXT_KEYS) {
+      const v = cand[key]
+      if (typeof v === "string" && v) return v
+    }
+  }
+  return ""
+}
+
+// repair is one attempt at a JSON line cut mid-write: drop the trailing
+// incomplete `,"key"` fragment and close the object again. Enough for a
+// truncated text event, which is the common case.
+function repair(raw) {
+  const i = raw.lastIndexOf(',"')
+  if (i <= 0) return null
+  try {
+    return JSON.parse(raw.slice(0, i) + "}")
+  } catch {
+    return null
+  }
+}
+
+// errorIn is the failure an ima stream ended in, or null. COMPLETED carries a
+// code the same way a JSON endpoint does; INNER_EXCEPTION / ERROR / FAILED
+// carry the reason in their own data.
+//
+// Code 3 with no message at all is what ima answers when it is throttling the
+// account, and it says nothing to say about it: a burst of questions is the
+// usual cause. It is recognised here so the user is told that, rather than
+// shown a bare "code 3" to look up.
+function errorIn(name, raw) {
+  if (name === "INNER_EXCEPTION" || name === "ERROR" || name === "FAILED") {
+    const doc = tryParse(raw)
+    const code = Number(doc?.Code ?? doc?.code ?? 0) || 0
+    const msg = doc?.Msg || doc?.msg || (raw ? "" : name)
+    return new IMAError(code, described(code, msg, name), 200)
+  }
+  if (name === "COMPLETED") {
+    const doc = tryParse(raw)
+    const code = Number(doc?.Code ?? doc?.code ?? 0) || 0
+    if (code !== 0) return new IMAError(code, described(code, doc?.Msg || doc?.msg || "", "COMPLETED"), 200)
+  }
+  return null
+}
+
+// BUSY is ima's throttling code. 1411 is the one both this package's notes and
+// its first draft ran into: a model the account may not use, answered as
+// expired ("模型失效") rather than as not allowed.
+const BUSY = 3
+const NOT_ALLOWED = 1411
+
+function described(code, msg, where) {
+  if (msg) return `${msg} (${code})`
+  if (code === BUSY) return `ima is not answering at the moment (code ${code}, no message —it throttles an account that asks in a burst); wait a moment and ask again`
+  if (code === NOT_ALLOWED) return `this account may not use that model (code ${code})`
+  return `code ${code}${where ? " at " + where : ""}, with no message`
+}
+
+function tryParse(raw) {
+  try {
+    return JSON.parse(raw)
+  } catch {
+    return null
+  }
+}
+
+// drain reads a whole answer, which is what a non-streaming client wants. The
+// reasoning goes separately, so it lands in reasoning_content and not in the
+// answer —ima's thinking and its answer are two blocks, and conflating them
+// puts a monologue in front of every reply.
+async function drain(res) {
+  let text = ""
+  let thinking = ""
+  let failed = null
+  await readSSE(res, (name, raw) => {
+    if (failed) return
+    const err = errorIn(name, raw)
+    if (err) {
+      failed = err
+      return
+    }
+    thinking += eventThinking(name, raw)
+    text += eventText(name, raw)
+  })
+  return { text, thinking, failed }
+}
+
+// ---- the model list ------------------------------------------------------------
+
+const byId = new Map(MODELS.map((m) => [m[0], m]))
+
+// modelOf is a table row as the shape everything downstream wants: the pair
+// ima takes, named. The static table and the account's own list both come
+// through here, so a request built from either has {type, modelId} —a raw
+// table row (an array) would send model_info with no type in it at all.
+function normalized(m) {
+  return Array.isArray(m)
+    ? { id: m[0], name: m[1], context: m[2], type: m[3], modelId: m[4], robot: ROBOT.KB, command: undefined, rate: "", rateValue: null, thinking: m[5], custom: false, copilot: false }
+    : m
+}
+
+// ---- 活动日历与签到 ------------------------------------------------------------
+//
+// 合并自上游 1.0.1（nircikt/magpie-ima，2026-12-07 真实账号实测）。本地原有
+// 签到只读流水；这里补上「活动日历 → 尝试领取 → 如实汇报」三段，并保留 30
+// 分钟冷却，免得一个「服务端还没发」的窗口被反复打成失败行。
+//
+// 实测事实：所有合法 reward_type 都被服务端 403（只放官方客户端领取），
+// 所以领取被拒不是 bug——如实说明，并指路去 ima 客户端点一次。
+
+const activityCache = new Map() // uid -> { at, value }
+const claiming = new Map() // `${uid}|${day}` -> { at, result }
+
+const num = (v) => {
+  const n = Number(v)
+  return Number.isFinite(n) ? n : 0
+}
+
+const looksLikeDayRow = (row) =>
+  !!row &&
+  typeof row === "object" &&
+  ("status" in row || "button" in row || "reward" in row || "top" in row || "date" in row || "day" in row)
+
+/** 从各种可能的外壳里挖出「每天一行」的数组；挖不到返回空数组，不猜。 */
+function pickDayRows(env) {
+  const candidates = [env?.infos, env?.activities, env?.days, env?.list, env?.data?.infos, env?.data?.activities, env?.data?.days, env?.data?.list, env?.data]
+  for (const cand of candidates) {
+    if (Array.isArray(cand) && cand.some(looksLikeDayRow)) return cand.filter(looksLikeDayRow)
+  }
+  if (Array.isArray(env)) return env.filter(looksLikeDayRow)
+  return []
+}
+
+/** "50算力" / "50" / 50 → 50；解析不了返回 0（不编数字）。 */
+function rewardAmount(reward) {
+  if (typeof reward === "number") return Number.isFinite(reward) ? reward : 0
+  const m = String(reward ?? "").match(/(\d+(?:\.\d+)?)/)
+  return m ? Number(m[1]) : 0
+}
+
+/** 「已领」判据：button 带「已领/已签」且不是「待解锁」。 */
+const isClaimedDay = (d) => {
+  const button = String(d?.button ?? "")
+  return /已领|已签/.test(button) && !/待|解锁/.test(button)
+}
+
+function normalizeDayRow(row) {
+  const day = String(row?.date ?? row?.day ?? row?.top ?? row?.index ?? "").slice(0, 32)
+  const button = String(row?.button ?? row?.Button ?? row?.action ?? "")
+  return {
+    day,
+    status: num(row?.status ?? row?.state),
+    button,
+    reward: rewardAmount(row?.reward),
+    rewardText: String(row?.reward ?? ""),
+    raw: row,
+  }
+}
+
+/** 北京时间当天 0 点（UTC+8），用来判定「今天」。 */
+function beijingMidnight(now = Date.now()) {
+  const d = new Date(now)
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), -8, 0, 0)
+}
+
+/** 北京时间的日期键，YYYY-MM-DD。 */
+function beijingDay(now = Date.now()) {
+  return new Date(now + 8 * 3600_000).toISOString().slice(0, 10)
+}
+
+/** 活动日历。失败不抛给调用方——它只是证据之一。 */
+async function readActivity(a, { now = Date.now() } = {}) {
+  const key = String(a?.uid || a?.access || "").slice(0, 80)
+  const hit = activityCache.get(key)
+  if (hit && now - hit.at < ACTIVITY_TTL) return hit.value
+  const today = beijingDay(now)
+  let value
+  try {
+    const env = await post(ACTIVITY_INFO_PATH, {}, a, { timeout: 15_000 })
+    const days = pickDayRows(env).map(normalizeDayRow)
+    value = {
+      ok: true,
+      days,
+      // 信封顶层的两个汇总（实测字段名）
+      checkinDays: num(env?.checkin_days ?? env?.checkinDays),
+      totalRewardPoints: num(env?.total_reward_points ?? env?.totalRewardPoints),
+      today: days.find((d) => d.day === "今日") || days.find((d) => d.day === today) || null,
+      // 先判已领，再判可领；满签奖励那行 button 带「解锁」，不算可领
+      claimable: days.filter(
+        (d) =>
+          !isClaimedDay(d) &&
+          (d.status === 3 || /待领|可领|去领/.test(d.button) || (/签到/.test(d.button) && !/解锁/.test(d.button))),
+      ),
+      claimed: days.filter(isClaimedDay),
+      raw: env,
+    }
+  } catch (e) {
+    value = { ok: false, days: [], today: null, claimable: [], claimed: [], error: String(e?.message ?? e) }
+  }
+  activityCache.set(key, { at: now, value })
+  return value
+}
+
+function clearActivityCache() {
+  activityCache.clear()
+}
+
+/** 收入流水（tab=2）。第一页按时间倒序，够覆盖当天；page_size 按服务端上限裁剪。 */
+async function readHistoryRows(a) {
+  const env = await post(HISTORY_PATH, { tab: 2, page_size: HISTORY_MAX_PAGE_SIZE }, a, { timeout: 15_000 })
+  const rows = env?.records ?? env?.data?.records ?? env?.data?.list ?? []
+  return Array.isArray(rows) ? rows : []
+}
+
+/** 今天的到账流水，按北京时间切日。 */
+function todayGrants(rows, now = Date.now()) {
+  const midnight = beijingMidnight(now)
+  return (Array.isArray(rows) ? rows : [])
+    .map((r) => ({
+      title: String(r?.title ?? r?.name ?? r?.desc ?? ""),
+      amount: num(r?.amount ?? r?.token ?? r?.value),
+      ts: num(r?.ts ?? r?.time ?? r?.create_time),
+      raw: r,
+    }))
+    .filter((r) => r.ts >= midnight)
+}
+
+const dailyGrants = (grants) => grants.filter((g) => /每日登录|每日福利|签到|登录福利/.test(g.title))
+
+/**
+ * 尝试领取每日福利。
+ *
+ * 实测（2026-12-07，真实账号）：缺 reward_type / reward_type=0 会被 proto 层
+ * 拒掉（1005 TYPE_UNSPECIFIED），而**所有合法枚举值（1–20）一律 HTTP 403**
+ * ——服务端只放官方客户端领。所以先打标准形状拿明确证据，被 403 时不再换
+ * body 瞎试，如实说明去客户端点。
+ */
+async function claimDaily(a) {
+  const day = beijingDay(Date.now())
+  const bodies = [{ reward_type: 3 }, {}, { reward_type: 0 }, { day }]
+  const tried = []
+  for (const body of bodies) {
+    try {
+      const env = await post(ACTIVITY_CHECKIN_PATH, body, a, { timeout: 12_000 })
+      const credit = num(env?.reward ?? env?.reward_amount ?? env?.token ?? env?.amount ?? env?.data?.reward ?? env?.data?.amount)
+      return { ok: true, credit, message: String(env?.msg ?? env?.Msg ?? ""), body, env }
+    } catch (e) {
+      tried.push({ body, code: e?.code ?? 0, status: e?.status ?? 0, message: String(e?.message ?? e) })
+      // 403 = 路由存在但不许第三方领：重试与换 body 都没用
+      if (e?.status === 403) return { ok: false, refused: true, tried, message: String(e?.message ?? e) }
+      if (e instanceof IMAError && (e.auth || e.code === BUSY)) throw e
+      if (e?.status === 404) return { ok: false, missing: true, tried, message: String(e?.message ?? e) }
+      // 1005（形状不对）等业务码换一档 body 再试
+    }
+  }
+  return { ok: false, tried, message: tried[tried.length - 1]?.message || "领取失败" }
+}
+
+// ---- 客户端代领（模仿官方客户端，而不是模仿 REST）---------------------------------
+//
+// 实测：服务端对任何非官方客户端的 check_in 一律 403（reward_type 0–21、
+// 网页/桌面 token、各种 cookie 与请求头全试过）。领取只能由 ima.copilot 自己
+// 发起，所以这里在 magpie 的定时签到里替用户点一下客户端：
+//   scripts/claim-via-client.ps1 —— 拉起客户端（没开就带无障碍开关）、打开
+//   「每日登录福利」页、点掉「签到/领取」按钮，返回 RESULT=CLICKED|...
+//
+// 只对客户端里正登录的那个号有效（uid 相同才代点），其他号不冒领。
+const CLIENT_CLAIM_SCRIPT = fileURLToPath(new URL("./scripts/claim-via-client.ps1", import.meta.url))
+
+function clientLoginUid() {
+  try {
+    return String(importLocalLogin()?.uid ?? "")
+  } catch {
+    return ""
+  }
+}
+
+function claimViaClient(a, { timeout = 90_000 } = {}) {
+  if (process.env.IMA_CLAIM_VIA_CLIENT === "0") return { clicked: false, reason: "off" }
+  const uid = clientLoginUid()
+  if (!uid || uid !== String(a?.uid ?? "")) return { clicked: false, reason: "not-client-account" }
+  try {
+    const r = spawnSync("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", CLIENT_CLAIM_SCRIPT], { timeout, encoding: "utf8", windowsHide: true })
+    const out = String(r.stdout ?? "")
+    const m = out.match(/RESULT=([^\r\n]+)/)
+    const result = m ? m[1].trim() : `exit-${r.status ?? "?"}`
+    return { clicked: /^CLICKED/.test(result), result }
+  } catch (e) {
+    return { clicked: false, reason: String(e?.message ?? e) }
+  }
+}
+
+/**
+ * 把证据合成一个 magpie 合法的签到结果。
+ *
+ * outcome 合法值只有 claimed / done / ineligible / inactive / captcha / failed。
+ */
+
+// 自动签到（不论 REST 还是代点客户端）都有可能被 ima 判为异常行为并取消签到
+// 资格。这句提示挂在每一次 checkin 结果后面，别让用户在不知情的情况下用它。
+const AUTO_CLAIM_NOTICE = "\n⚠ 用本插件自动签到有概率被取消签到资格，想稳请在官方客户端手动点"
+
+function withNotice(message) {
+  const text = String(message ?? "")
+  return text.includes(AUTO_CLAIM_NOTICE) ? text : text + AUTO_CLAIM_NOTICE
+}
+
+function summarizeCheckin({ grants = [], activity = null, claim = null, via = null, now = Date.now() }) {
+  const daily = dailyGrants(grants)
+  if (daily.length) {
+    const credit = daily.reduce((n, g) => n + g.amount, 0)
+    return {
+      outcome: "done",
+      ...(credit > 0 ? { credit } : {}),
+      message: `每日登录福利 +${credit || "?"} 算力（流水实证 ${new Date(daily[0].ts).toLocaleTimeString("zh-CN", { hour12: false, timeZone: "Asia/Shanghai" })}）`,
+    }
+  }
+  if (claim?.ok) {
+    const credit = num(claim.credit)
+    return {
+      outcome: "claimed",
+      ...(credit > 0 ? { credit } : {}),
+      message: credit > 0 ? `签到成功，+${credit} 算力` : "签到成功（ima 没回具体数值）",
+    }
+  }
+  const today = activity?.today
+  if (today && isClaimedDay(today)) {
+    return { outcome: "done", ...(today.reward > 0 ? { credit: today.reward } : {}), message: `今日福利已领取${today.reward ? `（+${today.reward} 算力）` : ""}` }
+  }
+  if (today && /过期|结束/.test(today.button)) {
+    return { outcome: "ineligible", message: "今天的签到窗口已关闭" }
+  }
+  // 实测（2026-12-08，六个账号 × reward_type 0–21 × 网页/桌面 token）：
+  // 服务端只放官方客户端领取，一律 403。这不是可重试的失败，按「不合条件」
+  // 汇报，别每天在 magpie 里刷一行红色 failed。
+  if (claim?.refused) {
+    return {
+      outcome: "ineligible",
+      message: via?.clicked
+        ? `今日福利${today?.reward ? ` +${today.reward}` : ""} 算力可领；已在 ima 客户端里替你点了「签到」，到账后本插件下一轮复核为 done`
+        : `今日福利${today?.reward ? ` +${today.reward}` : ""} 算力可领，但 ima 只允许官方客户端领取（服务端 403）；打开 ima 客户端点一次「签到」，本插件下次会在流水里复核到账`,
+    }
+  }
+  const reason = claim?.refused
+    ? `ima 只允许官方客户端领取（服务端 403）${today?.reward ? `，日历显示今天可领 ${today.rewardText || today.reward + " 算力"}` : ""}；打开 ima 客户端点一次「签到」，本插件下次会在流水里复核到账`
+    : claim?.message || activity?.error || "读取不到签到状态"
+  return { outcome: "failed", message: `签到未完成：${String(reason).slice(0, 180)}` }
+}
+
+// modelFor is the model a request is sent to.
+//
+// The account's catalogue and the static table are both consulted, and in this
+// order, because either can know something the other doesn't:
+//
+//   - the catalogue, for what the account actually has, including a model this
+//     table predates;
+//   - the static table, for anything the catalogue doesn't list. A catalogue
+//     that names only the four plain models would otherwise make every
+//     thinking variant unreachable, even though each of them was verified to
+//     answer;
+//   - the account's own preference, for an id neither knows —what the user
+//     last chose in ima's own UI, which may be a model this plugin has never
+//     heard of;
+//   - the default, which is a real model, because ima has no "auto" in its API
+//     (the frontend's Auto is a client-side switch over the same set).
+function modelFor(a, id) {
+  const live = liveModels.get(a.uid)
+  if (id) {
+    const named = live?.find((m) => m.id === id)
+    if (named) return named
+    const known = byId.get(id)
+    if (known) return normalized(known)
+  }
+  if (live?.length) {
+    // the copilot list is the one ima actually tells us this account prefers
+    // (preferred_model_id comes back with scene 1 and names a copilot model),
+    // so an id nothing recognises is answered on copilot's preferred model
+    const prefs = preferredModels.get(a.uid) ?? {}
+    const pref = live.find((m) => m.modelId === (prefs.COPILOT ?? prefs.KB)) ?? live.find((m) => m.copilot && !m.custom)
+    return pref ?? live.find((m) => !m.custom) ?? live[0]
+  }
+  return normalized(DEFAULT)
+}
+
+// liveModels is each account's own model list, read once at sign-in.
+const liveModels = new Map()
+
+// The catalogue request carries the cookie exactly as signed in. An earlier
+// version stripped CLIENT-TYPE from it, on the belief that the field decided
+// which models the catalogue lists; it does not, and stripping it is strictly
+// worse. Measured, with the account's own sign-in:
+//
+//   cookie as-is,       scene {}        → 4 official + 5 custom
+//   cookie as-is,       scene {"scene:1} → 12 copilot  + 5 custom
+//   CLIENT-TYPE gone,   scene {}        → 4 official, no custom
+//   CLIENT-TYPE gone,   scene {"scene:1} → 1 copilot (official_100000, named
+//                                               "默认模型"), no official_paid_*, 5 custom
+//
+// The 9-versus-4 that first suggested the field mattered was scene {} against
+// {"scene":1}, not the cookie's contents.
+
+// readModels is the account's catalogues as the plugin's rows: the knowledge
+// base's, then copilot's, merged and namespaced.
+//
+// The shape was read off real answers, which differ from a guess in three
+// ways worth keeping:
+//
+//   - `models` is at the TOP LEVEL. Almost every ima endpoint wraps its payload
+//     in a `data` envelope; this one does not, and looking only under `data`
+//     finds nothing.
+//   - `scene` selects the catalogue. `{"scene":1}` is copilot's twelve; `{}` is
+//     the knowledge base's four. Asking for one and calling it "the models" is
+//     how a plugin ends up offering a fifth of what the account can actually
+//     run.
+//   - There is no context window anywhere in it — no max_input_tokens, no limit
+//     field — so the static table's numbers are the only ones there are, and
+//     the copilot rows fall back to a guess that should be believed least.
+//
+// The copilot models carry their 算力倍率 in `model_token_copywriting` ("×0.2",
+// "×4.5 闲时"), which is kept: it spans 22× across the twelve and is the single
+// most useful thing to know when choosing one, since it is what a turn costs.
+//
+// Their model ids are per-account (`official_paid_ep-i2azx8ko`), so this table
+// cannot be static: it has to be asked for after signing in, which is why the
+// knowledge base's names are kept as a fallback for an account that has not
+// answered yet.
+async function readModels(a) {
+  const out = []
+  const seen = new Set()
+  const preferred = {}
+  // preferred_model_id comes back with the catalogue, and which one it names
+  // depends on the catalogue: scene 1's names a copilot model, the knowledge
+  // base's names a knowledge-base one. Both are kept, since they are what the
+  // account itself last chose on that robot.
+  let lastEnv = null
+
+  for (const [kind, scene] of Object.entries(SCENE)) {
+    let env
+    try {
+      env = await post(MODELS_PATH, scene, a, { timeout: 15_000 })
+    } catch {
+      continue
+    }
+    lastEnv = env
+    const rows = Array.isArray(env.models) ? env.models : []
+    for (const row of rows) {
+      const type = Number(row?.model_type ?? row?.type)
+      const modelId = row?.model_id ?? row?.id
+      const name = String(row?.model_name ?? row?.name ?? modelId ?? "")
+      if (!Number.isFinite(type) || !modelId || !name) continue
+      // a model ima's own catalogue calls 自定义模型 is one the user added
+      // themselves, with a UUID rather than an official name. It answers on
+      // both robots and is charged at no 算力, so it is listed once.
+      const custom = row?.describe === "自定义模型" || type === 1000000
+      const copilot = kind === "COPILOT" && !custom
+      // 原来这里 `if (!copilot) continue`，把知识库那批「免费问答」模型全丢了。
+      // 现在两批都收：copilot 那 13 个按算力计费，知识库那几个不扣算力。
+      // 免费的那批 id 加 free/ 前缀，和 copilot/ 明确分开，用户一眼能看出
+      // 哪条不花钱；同一个模型（Hy3）在两边的 type 不同，不会互相顶掉。
+      const free = kind !== "COPILOT" && !custom
+      // 自定义模型两边都能答、不扣算力，所以裸名只列一次。
+      // ⚠ 这里的守卫必须把 custom 算上：上一版写的是 `if (!copilot && !free) continue`，
+      // 于是下面 `custom ? slug(name)` 那条分支永远走不到，用户自己加的模型
+      // 在列表里凭空消失（实测登录后只剩 free/ 与 copilot/ 两批）。
+      if (!copilot && !free && !custom) continue
+      // model_type 100000 is CopilotDefault — "自动选择最优模型", whose name is
+      // Chinese and slugifies to nothing, so it is named for what it is
+      const id = copilot
+        ? COPILOT_PREFIX + (type === 100000 ? "auto" : slug(name))
+        : free
+          ? FREE_PREFIX + knownKbId(type, modelId)
+          : custom
+            ? slug(name)
+            : knownKbId(type, modelId)
+      if (seen.has(id)) continue
+      seen.add(id)
+      const known = copilot ? null : MODELS.find((m) => Number(m[3]) === type && m[4] === String(modelId))
+      out.push({
+        id,
+        name,
+        context: known?.[2] || 128000,
+        type,
+        modelId: String(modelId),
+        robot: copilot ? ROBOT.COPILOT : ROBOT.KB,
+        // copilot's command_info carries a type; the knowledge base's does not
+        command: copilot ? 2000 : undefined,
+        rate: copilot ? rateOf(row) : "",
+        rateValue: copilot ? rateValueOf(row) : null,
+        // 标成 thinking 后 magpie 才会给出 reasoning_effort 开关，
+        // 那个开关会变成 enable_enhancement（见 enhanceOf）。
+        thinking: copilot,
+        custom,
+        copilot,
+        free,
+      })
+      if (row?.is_default === true) preferred[kind] = String(modelId)
+      const pref = String(env?.preferred_model_id ?? "")
+      if (pref) preferred[kind] = pref
+
+      // A knowledge-base model hangs its thinking sibling off itself under
+      // sub_model_infos, keyed "1". The key is NOT the model_type — DeepSeek's
+      // plain is type 3 and its thinking type 1 — so the pair is read out of the
+      // sub-model rather than computed. enable_thinking is false on every one
+      // ima returns, including ones that demonstrably think, so it is not read.
+      if (kind !== "COPILOT") {
+        const subs = row?.sub_model_infos ?? {}
+        const thinking = Object.values(subs).find((s) => s?.model_id && String(s.model_id) !== String(modelId))
+        const tType = Number(thinking?.model_type)
+        const tKnown = Number.isFinite(tType) && MODELS.find((m) => Number(m[3]) === tType && m[4] === String(thinking.model_id))
+        if (tKnown) {
+          const tid = tKnown[0]
+          if (!seen.has(tid)) {
+            seen.add(tid)
+            out.push({
+              id: tid,
+              name: tKnown[1],
+              context: tKnown[2] || known?.[2] || 128000,
+              type: tType,
+              modelId: String(thinking.model_id),
+              robot: ROBOT.KB,
+              command: undefined,
+              rate: "",
+              rateValue: null,
+              thinking: true,
+              custom: false,
+              copilot: false,
+            })
+          }
+        }
+      }
+    }
+  }
+  if (Object.keys(preferred).length) preferredModels.set(a.uid, preferred)
+
+  if (out.length) liveModels.set(a.uid, out)
+  return out
+}
+
+// slug is a model name as an id: lower, ASCII-ish, with runs collapsed. The
+// custom models' names are already ids (deepseek-v4.1-flash), so this leaves
+// them alone; the official ones become readable (DeepSeek-V4.1-Flash →
+// deepseek-v4.1-flash).
+const slug = (name) =>
+  String(name)
+    .toLowerCase()
+    .replace(/[^a-z0-9.]+/g, "-")
+    .replace(/^-+|-+$/g, "") || "model"
+
+// knownKbId keeps the knowledge base's ids stable across versions, so an agent
+// set to `deepseek-v4-flash` keeps working; a model the table has never heard
+// of falls back to its ima id, which is always usable.
+function knownKbId(type, modelId) {
+  const known = MODELS.find((m) => Number(m[3]) === type && m[4] === String(modelId))
+  return known?.[0] ?? String(modelId)
+}
+
+// rateOf is the 算力 multiplier as ima words it — "×0.2", "×4.5 闲时".
+function rateOf(row) {
+  return String(row?.model_token_copywriting ?? "").trim()
+}
+
+// rateValueOf is the same number, for choosing between models. "×4.5 闲时" is
+// 4.5 and means the same; anything unparsable is unknown (null) rather than 0,
+// which would make an unpriced model look free.
+function rateValueOf(row) {
+  const n = Number.parseFloat(String(row?.model_token_copywriting ?? "").replace(/[^\d.]/g, ""))
+  return Number.isFinite(n) && n > 0 ? n : null
+}
+
+// preferredModels is each account's own choice, per catalogue.
+const preferredModels = new Map()
+
+// ensureModels reads the account's catalogue once, before the first question,
+// and leaves it alone after. Without this the provider's `models` hook would
+// be the only thing that ever populated it, and an agent that never lists the
+// models —which is most of them —would ask with the static table while a
+// model ima has since added went unseen.
+const modelsRead = new Map()
+
+async function ensureModels(a) {
+  const at = modelsRead.get(a.uid) ?? 0
+  if (Date.now() - at < 30 * 60 * 1000) return
+  modelsRead.set(a.uid, Date.now())
+  await readModels(a)
+}
+
+// ---- the bridge ----------------------------------------------------------------
+
+// SESSION carries the conversation magpie (or OpenCode) names a request by,
+// from the chat.headers hook to the fetch below. It goes no further.
+const SESSION = "x-magpie-ima-session"
+
+// sessionOf takes the conversation id off the header and deletes it: it is
+// this plugin's own bookkeeping and ima has no such header.
+function sessionOf(headers) {
+  const s = String(headers.get(SESSION) ?? "").trim()
+  headers.delete(SESSION)
+  return s.slice(0, 128)
+}
+
+// conversationOf names the conversation a request belongs to: the session
+// magpie named it, else the first user message of the chat, which every later
+// turn repeats. "" when neither names one —then every request opens its own
+// session, which is the old behaviour and loses continuity, but a made-up id
+// from the request alone would be worse (it would split one conversation
+// across sessions).
+function conversationOf(chat, session) {
+  if (session) return "session:" + session
+  const msgs = Array.isArray(chat?.messages) ? chat.messages : []
+  for (const m of msgs) {
+    if (m?.role !== "user") continue
+    const text = partText(m.content).trim()
+    if (text) return "first:" + text.slice(0, 500)
+  }
+  return ""
+}
+
+// opening asks the first question of a session: the earlier turns a
+// replacement session carries, the chat's instructions (ima has no system
+// role, so they are part of the question), and the question itself.
+const opening = (carried, instructions, question) => [carried, instructions, question].filter(Boolean).join("\n\n")
+
+// enhanceOf decides whether ima's 增强（更深思考）开关被打开。
+//
+// ima 没有"思考档位"这种连续参数 —— 只有一个 enable_enhancement 布尔。
+// 实测同一个问题（鸡兔同笼，hy4-flash）：
+//   false → 9 个 thinking 块，输出 5,626 字
+//   true  → 15 个 thinking 块，输出 8,043 字
+// 所以这里把它接到标准的 reasoning_effort 上：high/medium 开，none/low/缺省关。
+// IMA_ENHANCE=1 可以强制全局打开。
+function enhanceOf(chat) {
+  if (String(process.env.IMA_ENHANCE ?? "") === "1") return true
+  const e = String(chat?.reasoning_effort ?? chat?.reasoningEffort ?? "").toLowerCase()
+  const on = e === "high" || e === "medium"
+  // 留一行日志，否则"没生效"和"模型本来就答得短"分不清
+  console.log(`[ima] reasoning_effort="${e || "(无)"}" → enable_enhancement=${on}`)
+  return on
+}
+
+async function qa(a, sessionId, question, model, enhance = false) {
+  const res = await fetch(QA, {
+    method: "POST",
+    headers: headers(a, {
+      Accept: "text/event-stream",
+      // the desktop client sends text/plain for a chat, and copilot's chat is
+      // only answered when it does
+      ...(model.copilot ? { "Content-Type": "text/plain;charset=UTF-8" } : {}),
+    }),
+    body: JSON.stringify({
+      session_id: sessionId,
+      robot_type: model.robot ?? ROBOT.KB,
+      question,
+      question_type: 2,
+      command_info: model.copilot ? { type: model.command ?? 2000, copilot_qa_info: {} } : { question_info: {} },
+      client_id: randomUUID(),
+      // enable_enhancement 是 ima 唯一能调「思考深度」的开关（实测同一问题：
+      // false 9 个 thinking 块 / 5626 字，true 15 块 / 8043 字）。
+      // 它原本写死 false，现在由请求的 reasoning_effort 或 IMA_ENHANCE=1 决定。
+      model_info: { model_type: model.type, model_id: model.modelId, enable_enhancement: !!enhance },
+      // copilot carries a tool list; this sends none, because nothing here
+      // will execute a call ima's copilot makes
+      ...(model.copilot ? { history_info: {}, client_tools: [] } : {}),
+    }),
+    signal: AbortSignal.timeout(10 * 60 * 1000),
+  })
+  if (!res.ok) {
+    const text = await res.text().catch(() => "")
+    throw new IMAError(0, `ima: HTTP ${res.status} ${truncate(text)}`, res.status)
+  }
+  return res
+}
+
+// completion is an aggregated answer as chat.completion. ima reports no token
+// counts, so usage is zeros rather than a number invented from a character
+// count —a client that shows cost would otherwise show a wrong one.
+function completion(model, text, thinking) {
+  return {
+    id: "chatcmpl-" + randomBytes(12).toString("hex"),
+    object: "chat.completion",
+    created: Math.floor(Date.now() / 1000),
+    model,
+    choices: [
+      {
+        index: 0,
+        message: { role: "assistant", content: text, ...(thinking ? { reasoning_content: thinking } : {}) },
+        finish_reason: "stop",
+      },
+    ],
+    usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+  }
+}
+
+// errorResponse is an OpenAI error the agent reads, carrying magpie's
+// "signIn: kept" so a business rejection (a session that was spent, a turn
+// ima refused) isn't taken for a dead account.
+function errorResponse(status, message, signIn) {
+  const headers = { "content-type": "application/json" }
+  if (signIn) headers["X-Magpie-Sign-In"] = signIn
+  return new Response(JSON.stringify({ error: { message, type: "api_error", code: null } }), { status, headers })
+}
+
+// ---- the plugin -----------------------------------------------------------------
+
+export const ImaAuthPlugin = async ({ client, $ }) => {
+  // the instruction text each open session was started with, so a replacement
+  // session for the same conversation still has it
+  const systems = new Map()
+
+  const account = async (auth, { save = true } = {}) => {
+    const a = fromAuth(auth)
+    if (!a) throw new Error("this ima account isn't signed in")
+    a.systems = systems
+    return await fresh(
+      { ...a, expires: auth.expires },
+      save
+        ? async (next) => {
+            try {
+              await client?.auth?.set?.({ path: { id: "ima" }, body: { ...auth, access: next.access, refresh: next.refresh, cookie: next.cookie, expires: next.expires } })
+            } catch {}
+          }
+        : undefined,
+    )
+  }
+
+  // send is one turn: find or open the session, then ask. Returns the entry
+  // the answer belongs to and the ima response still unread, or a finished
+  // error response —the answer has to be read by the caller, in the shape
+  // the client asked for.
+  const send = async (a, chat, session) => {
+    await ensureModels(a)
+    const model = modelFor(a, String(chat.model ?? DEFAULT[0]))
+    const question = lastUserText(chat)
+    const conv = conversationOf(chat, session)
+    // the instructions ride on the session's first question: ima has no system
+    // role, and repeating an agent's whole system prompt on every turn of a
+    // 20-message session would spend most of the window on it
+    const instructions = systemText(chat)
+    if (instructions) systems.set(conv, instructions)
+    // thinking depth: ima only has this one boolean, driven by reasoning_effort
+    const enhance = enhanceOf(chat)
+
+    const robot = model.robot ?? ROBOT.KB
+    let entry = getSession(a, conv, robot)
+    // only a session far past the documented cap is replaced unasked. ima
+    // accepted 26 messages against a stated limit of 20 on a real account,
+    // so rotating at the cap would throw away live context for nothing; a
+    // session ima really has finished is caught by the code 5 / 51 path
+    // below instead, which rebuilds it and asks again
+    const carried = entry ? transcript(entry) : ""
+    if (entry && entry.turns.length * 2 + 2 > ROTATE_AT) entry = null
+    if (!entry) {
+      const id = await initSession(a, question, robot)
+      entry = { id, turns: [] }
+      putSession(a, conv, entry, robot)
+      return { entry, res: await qa(a, id, opening(carried, systems.get(conv), question), model, enhance) }
+    }
+    try {
+      return { entry, res: await qa(a, entry.id, question, model, enhance) }
+    } catch (e) {
+      // the session died (a spent one, or one ima has expired server-side):
+      // a new one, carrying the earlier turns, and the same question again
+      if (!e?.session) throw e
+      const before = transcript(entry)
+      dropSession(a, conv, robot)
+      const id = await initSession(a, question, robot)
+      const next = { id, turns: [] }
+      putSession(a, conv, next, robot)
+      return { entry: next, res: await qa(a, id, opening(before, systems.get(conv), question), model, enhance) }
+    }
+  }
+
+  // turn is one chat end to end, on a sign-in that's already been made fresh.
+  const turn = async (auth, a, chat, session) => {
+    const model = modelFor(a, String(chat.model ?? DEFAULT[0]))
+    const question = lastUserText(chat)
+    const conv = conversationOf(chat, session)
+    // a chat with nothing to ask is the client's mistake, not ima's, and is
+    // answered before any session is opened
+    if (!question) return errorResponse(400, "ima: the chat has no user turn to ask", "kept")
+
+    let entry = null
+    let res = null
+    try {
+      ;({ entry, res } = await send(a, chat, session))
+    } catch (e) {
+      if (!e?.auth) return errorResponse(502, `ima: ${e?.message ?? e}`, "kept")
+      // a refused token: renew once and take the turn again from a new
+      // session —the old one belonged to the token that was refused
+      let saved = null
+      try {
+        saved = await renew(a, async (next) => {
+          try {
+            await client?.auth?.set?.({ path: { id: "ima" }, body: { ...auth, access: next.access, refresh: next.refresh, cookie: next.cookie, expires: next.expires } })
+          } catch {}
+        })
+      } catch (e2) {
+        return errorResponse(401, `ima: the sign-in was refused and could not be renewed —${e2?.message ?? e2}. Sign in again.`, "expired")
+      }
+      warned.delete(a.uid)
+      dropSession(a, conv)
+      try {
+        ;({ entry, res } = await send(saved, chat, session))
+      } catch (e3) {
+        if (e3?.auth) return errorResponse(401, `ima: the sign-in was refused again after renewal —${e3.message}. Sign in again.`, "expired")
+        return errorResponse(502, `ima: ${e3?.message ?? e3}`, "kept")
+      }
+    }
+
+    if (!chat.stream) {
+      const { text, thinking, failed } = await drain(res)
+      entry.turns.push({ q: question, a: text })
+      if (failed && (failed.auth || failed.session)) {
+        // the session failed mid-answer: same handling as one that failed
+        // before any text, with what was answered so far still carried
+        dropSession(a, conv)
+        try {
+          ;({ entry, res } = await send(a, chat, session))
+          return await turnAgain(auth, a, chat, session, entry, res, question, model)
+        } catch (e) {
+          return errorResponse(502, `ima: ${e?.message ?? e}`, "kept")
+        }
+      }
+      if (failed) return errorResponse(502, `ima: ${failed.message}`, "kept")
+      return new Response(JSON.stringify(completion(model.id, text, thinking)), { headers: { "content-type": "application/json" } })
+    }
+
+    // streaming. ima's events go out as OpenAI chunks. A failure inside the
+    // stream can't be a status code any more —the 200 is already out —so it
+    // goes out as an error frame, which is the last thing a client can read.
+    const id = "chatcmpl-" + randomBytes(12).toString("hex")
+    const created = Math.floor(Date.now() / 1000)
+    const enc = new TextEncoder()
+    const stream = new ReadableStream({
+      start(ctl) {
+        let answer = ""
+        let closed = false
+        const frame = (o) => ctl.enqueue(enc.encode("data: " + JSON.stringify(o) + "\n\n"))
+        const finish = () => {
+          if (closed) return
+          closed = true
+          frame({ id, object: "chat.completion.chunk", created, model: model.id, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })
+          ctl.enqueue(enc.encode("data: [DONE]\n\n"))
+          ctl.close()
+        }
+        const fail = (message) => {
+          if (closed) return
+          closed = true
+          frame({ error: { message, type: "api_error", code: null } })
+          ctl.close()
+        }
+        const onEvent = (name, raw) => {
+          if (closed) return
+          const err = errorIn(name, raw)
+          if (err) return fail(`ima: ${err.message}`)
+          // ima sends the reasoning and the answer as two blocks in the same
+          // stream; they go to different fields of the same delta, so a client
+          // that shows thinking shows it and one that doesn't sees the answer
+          // alone
+          const reasoning = eventThinking(name, raw)
+          const text = eventText(name, raw)
+          if (reasoning || text) {
+            answer += text
+            frame({
+              id,
+              object: "chat.completion.chunk",
+              created,
+              model: model.id,
+              choices: [{ index: 0, delta: { ...(reasoning ? { reasoning_content: reasoning } : {}), ...(text ? { content: text } : {}) }, finish_reason: null }],
+            })
+          }
+          if (CONTROL_EVENTS.has(name)) {
+            entry.turns.push({ q: question, a: answer })
+            finish()
+          }
+        }
+        readSSE(res, onEvent).then(() => finish(), (e) => fail(`ima: ${e?.message ?? e}`))
+      },
+    })
+    return new Response(stream, { headers: { "content-type": "text/event-stream", "cache-control": "no-cache" } })
+  }
+
+  // turnAgain answers a non-streaming chat whose first session failed
+  // mid-answer: the session has already been replaced and asked again, so
+  // this is the same shaping turn does, on the new response.
+  const turnAgain = async (auth, a, chat, session, entry, res, question, model) => {
+    const { text, thinking, failed } = await drain(res)
+    entry.turns.push({ q: question, a: text })
+    if (failed) return errorResponse(502, `ima: ${failed.message}`, "kept")
+    return new Response(JSON.stringify(completion(model.id, text, thinking)), { headers: { "content-type": "application/json" } })
+  }
+
+  return {
+    config: async (config) => {
+      config.provider ??= {}
+      config.provider.ima ??= {}
+      const p = config.provider.ima
+      p.name = "ima（ima加强了签到鉴权，非ima客户端有概率被取消签到资格）"
+      p.npm ??= NPM
+      p.api ??= API
+      p.models = { ...configModels(), ...(p.models ?? {}) }
+    },
+
+    // the conversation's id, which the fetch below carries over to the ima
+    // session it opens
+    "chat.headers": async (input, output) => {
+      const id = input?.model?.providerID ?? input?.provider?.info?.id
+      if (id !== "ima" || !input?.sessionID) return
+      output.headers[SESSION] = String(input.sessionID).slice(0, 128)
+    },
+
+    provider: {
+      id: "ima",
+      // the account's own model list once signed in; the static table until
+      // then, or if ima doesn't answer
+      async models(provider, { auth }) {
+        if (auth?.type !== "oauth" || !auth.access) return provider.models
+        try {
+          const a = await account(auth, { save: false })
+          const ms = await readModels(a)
+          if (!ms.length) return provider.models
+          return Object.fromEntries(ms.map((m) => [m.id, modelOf(provider, m)]))
+        } catch {
+          return provider.models
+        }
+      },
+    },
+
+    auth: {
+      provider: "ima",
+      icon: ICON,
+      // magpie renews ahead of time, once per account, before its requests,
+      // models and usage ask. The check inside the loader stays for OpenCode,
+      // which doesn't call this — and usage renews for itself too, because a
+      // card the user refreshes by hand has no reason to wait for a background
+      // pass that may not have run.
+      refreshLead: SKEW + 60 * 1000,
+      refresh: (auth) => refreshed(auth),
+
+      // magpie's own hook, which OpenCode ignores. Its shape is fixed by
+      // magpie's source:
+      //
+      //   auth.usage(getAuth, provider) → {
+      //     plan?, user?, until?, renew?: "auto"|"off", balance?, error?,
+      //     resets?: { count, until?, byWindow?, fiveHour?, weekly? },
+      //     windows?: [{ name, used /*percent*/, display?, amount?, limit?,
+      //                   unit?, span?, model?, models?, notModels?, aside? }],
+      //     signIn?: "expired" | "kept" | "renewed"
+      //   }
+      //
+      // balance is a STRING, not a number — magpie renders it verbatim as
+      // "what is left on the account besides its windows", which is exactly
+      // what 算力 is. ima publishes no rate-limit window, so windows stays
+      // empty and the allowance is the balance.
+      usage: async (getAuth) => {
+        try {
+          const auth = typeof getAuth === "function" ? await getAuth() : getAuth
+          const stored = fromAuth(auth)
+          if (!stored) return { error: "ima: that sign-in carries no cookie", signIn: "expired" }
+          // fresh() renews when the token is due, and returns the account to
+          // read with. Reading with the old token instead is what made this
+          // card say "unavailable" hours after the sign-in had gone, because
+          // the token had died and nothing here had replaced it.
+          const a = await fresh(stored)
+          const b = await readBalance(a)
+          return { balance: `${b.balance} ${b.unit}`, user: a.uid || "", windows: [] }
+        } catch (e) {
+          // no signIn key: this is a read that failed, not one that proves the
+          // account is signed out, and marking it expired would be wrong
+          return { error: `ima: ${e?.message ?? e}` }
+        }
+      },
+
+      // ═══ 每日签到 ═══════════════════════════════════════════════════
+      /**
+       * ima 的「每日登录福利」由服务端每天 09:00 左右自动发放（流水里
+       * title 含「每日登录福利」，record_type=1，通常 50 算力，活动期 70/90）。
+       *
+       * 合并自上游 1.0.1（nircikt/magpie-ima，2026-12-07 实测）：先看流水证据，
+       * 再看活动日历，然后尝试领取，最后如实汇报。
+       *   流水里今天已有福利 → done（服务端发的，不是我们领的）
+       *   日历说今天可领     → 调 /check_in；成功 claimed，被拒 failed（带原因）
+       *   日历说已领 / 已过期 → done / ineligible
+       *   什么都读不到       → failed（可重试）
+       *
+       * ⚠ 实测所有合法 reward_type 都被服务端 403（只放官方客户端领），
+       * 所以被拒时如实说明并指路去 ima 客户端点一次；30 分钟内不重复打上游。
+       */
+      async checkin(getAuth) {
+        let auth
+        try {
+          auth = typeof getAuth === "function" ? await getAuth() : getAuth
+        } catch (e) {
+          return { outcome: "failed", message: `ima: 读取登录态失败：${e?.message ?? e}` }
+        }
+        const stored = fromAuth(auth)
+        if (!stored) return { outcome: "ineligible", message: "ima 尚未登录" }
+
+        let a
+        try {
+          a = await fresh(stored)
+        } catch (e) {
+          return { outcome: "failed", message: `ima: 续期失败：${e?.message ?? e}` }
+        }
+
+        // 同一账号同一天 30 分钟内不重复打上游：一个「还没发」的窗口不该被刷成失败行
+        const day = beijingDay()
+        const memoKey = `${a.uid}|${day}`
+        const memo = claiming.get(memoKey)
+        if (memo && Date.now() - memo.at < CLAIM_COOLDOWN) return memo.result
+
+        const result = await (async () => {
+        // ① 流水：唯一无法伪造的到账证据
+        let grants = []
+        try {
+          grants = todayGrants(await readHistoryRows(a), Date.now())
+        } catch (e) {
+          if (e?.auth) return { outcome: "failed", message: "ima 登录已失效，签到前先重新登录" }
+        }
+        const paid = dailyGrants(grants)
+        if (paid.length) return summarizeCheckin({ grants, now: Date.now() })
+
+        // ② 活动日历：今天能不能领
+        const activity = await readActivity(a)
+
+        // ③ 真正去领：被服务端 403 时如实说明，不换 body 瞎试
+        let claim = null
+        try {
+          claim = await claimDaily(a)
+          if (claim?.ok) clearActivityCache()
+        } catch (e) {
+          if (e?.auth) return { outcome: "failed", message: "ima 登录已失效，签到前先重新登录" }
+          claim = { ok: false, message: String(e?.message ?? e) }
+        }
+
+        // 403 = 服务端只放官方客户端。若这个号就是客户端里登着的那个，替用户点一下
+        let via = null
+        if (claim?.refused) {
+          via = claimViaClient(a)
+          if (via.clicked) {
+            try {
+              const afterClick = todayGrants(await readHistoryRows(a), Date.now())
+              if (dailyGrants(afterClick).length) return summarizeCheckin({ grants: afterClick, activity, claim: null, now: Date.now() })
+            } catch {
+              /* 点完还是读不到就按原证据汇报 */
+            }
+          }
+        }
+
+        // 领完再读一次流水：ima 的到账可能就在刚才
+        if (claim?.ok) {
+          try {
+            const after = todayGrants(await readHistoryRows(a), Date.now())
+            if (dailyGrants(after).length) return summarizeCheckin({ grants: after, activity, claim, now: Date.now() })
+          } catch {
+            /* 读不到就按已有证据汇报 */
+          }
+        }
+        return summarizeCheckin({ grants, activity, claim, via, now: Date.now() })
+        })()
+
+        claiming.set(memoKey, { at: Date.now(), result })
+        return result
+      },
+
+      async loader(getAuth) {
+        return {
+          baseURL: API,
+          apiKey: "",
+          async fetch(input, init) {
+            const auth = await getAuth()
+            if (auth?.type !== "oauth") throw new Error("ima isn't signed in")
+            const req = input instanceof Request ? input : null
+            const headers = new Headers(init?.headers ?? req?.headers)
+            headers.delete("authorization")
+            headers.delete("x-api-key")
+            const session = sessionOf(headers)
+            let body = init?.body
+            if (body === undefined && req) body = await req.clone().text()
+            const chat = parseJSON(body)
+            if (!chat) return errorResponse(400, "ima: the request isn't a chat this plugin can ask", "kept")
+            return await turn(auth, await account(auth), chat, session)
+          },
+        }
+      },
+
+      methods: [
+        {
+          type: "oauth",
+          label: "扫码登录（推荐）",
+          // 微信网站应用扫码，移植自 dsh 桌面端 JetHub 的 ima-qr-login。
+          // appid wx0d63f5de059f1d52 + redirect_uri /wikis，扫完能拿到 code，
+          // 再用 /cgi-bin/auth_login/login 换 token —— 全程不碰 HttpOnly cookie。
+          authorize: async () => {
+            const since = Date.now()
+            const ok = await ensureQrDaemon()
+            const page = `${QR_PUBLIC}/q/new`
+            if (!ok) {
+              return {
+                url: page,
+                instructions:
+                  `扫码服务没起来（端口 ${QR_PORT} 可能被占）。\n` +
+                  `手动跑：node "${QR_DAEMON}"`,
+                method: "code",
+                async callback(i) {
+                  const cookie = extractImaCookie(i?.code ?? i ?? "")
+                  const token = cookieField(cookie, "IMA-TOKEN")
+                  const uid = cookieField(cookie, "IMA-UID")
+                  if (!token || !uid) return { type: "failed", error: "这段内容里没有 IMA-TOKEN" }
+                  try {
+                    await readModels({ cookie, uid, systems: new Map() })
+                  } catch (e) {
+                    return { type: "failed", error: `ima 不接受：${e?.message ?? e}` }
+                  }
+                  return { ...toAuth(cookie, { uid, accountId: uid }), type: "success" }
+                },
+              }
+            }
+            return {
+              url: page,
+              instructions: [
+                "① 点上面的链接打开二维码页面（或手动访问）",
+                `   ${page}`,
+                "② 用微信「扫一扫」，在手机上点「确认登录」",
+                "③ 页面会自己变绿，这张卡片也会自动变成已登录",
+                "",
+                "扫码会话由常驻服务托管，刷新/重开页面都会自动换新码，",
+                "不会再出现「会话已失效」。",
+              ].join("\n"),
+              method: "auto",
+              async callback() {
+                const r = await waitQrDaemon(since)
+                if (!r?.ok) return { type: "failed", error: r?.error ?? "扫码未完成" }
+                try {
+                  await readModels({ cookie: r.cookie, uid: r.uid, systems: new Map() })
+                } catch (e) {
+                  return { type: "failed", error: `ima 不接受这次扫码登录：${e?.message ?? e}` }
+                }
+                return { ...toAuth(r.cookie, { uid: r.uid, accountId: r.uid }), type: "success" }
+              },
+            }
+          },
+        },
+        {
+          type: "oauth",
+          label: "免费档 · 读取本机 ima.copilot",
+          // 只加一种「取登录态」的入口，provider / 模型 / 额度 / 签到 / 扫码
+          // 全部沿用原有实现，扫码那条路一行没动。
+          // 本机装过 ima.copilot 并登录，就能用 DPAPI 直接解出登录态，
+          // 省掉扫码和粘 cookie 两步。
+          authorize: () => {
+            const st = localClientStatus()
+            const where =
+              st.profiles.length > 0
+                ? st.profiles.map((p) => `  ${p}`).join("\n")
+                : "  （没找到 ima.copilot 的 Preferences）"
+            return {
+              url: HOST,
+              instructions: [
+                "免费档：直接读本机已登录的 ima.copilot，不扫码、不粘 cookie。",
+                "",
+                "已找到的客户端配置：",
+                where,
+                "",
+                st.hasSeed ? "另有上次导入的种子文件可复用。" : "",
+                "",
+                "① 确认 ima.copilot 客户端登录过（登录后建议正常退出一次，让凭证落盘）。",
+                "② 点「继续」，插件会解密并保存登录态。",
+                "③ 保存后这个 provider 立刻可用，模型与额度跟扫码版完全一致。",
+              ]
+                .filter((s) => s !== "")
+                .join("\n"),
+              method: "auto",
+              opened: true,
+              async callback() {
+                let state
+                try {
+                  state = importLocalLogin()
+                } catch (e) {
+                  return { type: "failed", error: `读取本机 ima 登录态失败：${e?.message ?? e}` }
+                }
+                if (!state) {
+                  return {
+                    type: "failed",
+                    error:
+                      "没找到本机 ima.copilot 的登录态。请先打开 ima.copilot 登录；若刚退出过，再打开它一次让凭证落盘，然后重试。",
+                  }
+                }
+                const cookie = toAuthCookieOf(state)
+                // 验一下这条登录态真能用，免得存进去才发现是坏的
+                try {
+                  await readModels({ cookie, uid: state.uid, systems: new Map() })
+                } catch (e) {
+                  return { type: "failed", error: `ima 不接受这次导入：${e?.message ?? e}` }
+                }
+                saveSeed(state)
+                return { ...toAuth(cookie, { uid: state.uid, accountId: state.accountId || state.uid }), type: "success" }
+              },
+            }
+          },
+        },
+      ],
+    },
+  }
+}
+
+// ---- the static model table -------------------------------------------------------
+
+function configModels() {
+  return Object.fromEntries(MODELS.map((m) => [m[0], { name: m[1], limit: { context: m[2], output: 0 }, tool_call: false }]))
+}
+
+function modelOf(provider, m) {
+  return {
+    id: m.id,
+    providerID: provider.id,
+    name: m.name,
+    api: { id: m.id, url: API, npm: NPM },
+    status: "active",
+    headers: {},
+    options: {},
+    cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
+    limit: { context: m.context ?? 0, output: 0 },
+    capabilities: {
+      temperature: false,
+      reasoning: !!m.thinking,
+      attachment: false,
+      // ima has no tool channel at all: a tool_call here would be a promise
+      // the API can't keep, so the model is declared as taking none and an
+      // agent picks a different provider for tool work
+      toolcall: false,
+      input: { text: true, image: false, audio: false, video: false, pdf: false },
+      output: { text: true, image: false, audio: false, video: false, pdf: false },
+      interleaved: false,
+    },
+    release_date: "",
+    variants: m.thinking ? { on: { reasoningEffort: "high" }, off: { reasoningEffort: "none" } } : {},
+    // 免费的那批：magpie 只认 `free: true` 这一个字段（`rate: 0` 会被当成
+    // 没给倍率，不是免费），所以按官方文档写 free，再用 tag 标出来。
+    ...(m.free ? { free: true, tag: "免费" } : {}),
+  }
+}
+
+function parseJSON(s) {
+  if (s && typeof s === "object") return s
+  try {
+    const v = JSON.parse(String(s ?? ""))
+    return v && typeof v === "object" ? v : null
+  } catch {
+    return null
+  }
+}
+
+// for tests
+export const _internal = { bkn, cookieField, claimViaClient, withToken, title, partText, systemText, lastUserText, eventText, eventThinking, errorIn, conversationOf, modelFor, readModels, MODELS, AUTH_CODES, CONTROL_EVENTS, QA, INIT_SESSION, REFRESH, MODELS_PATH, HOST, MSGS_LIMIT, ROTATE_AT }

@@ -1,0 +1,63 @@
+{
+  "name": "@johorion/magpie-ima-free-copilot",
+  "version": "0.4.3",
+  "description": "magpie / OpenCode 的 ima（腾讯 ima.copilot）供应商插件：扫码或读本机客户端登录，知识库免费模型与 copilot/free 模型按账号实时下发，卡片显示算力余额；每日签到先查流水与活动日历再尝试领取并如实汇报。提示：ima 加强了签到鉴权，用本插件自动签到有概率被取消签到资格。",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": "./index.mjs",
+  "scripts": {
+    "test": "node --test ima.test.mjs",
+    "smoke": "node smoke.mjs",
+    "scan": "node scripts/scan-personal.mjs",
+    "verify:live": "node scripts/verify-live.mjs",
+    "verify:quota": "node scripts/verify-quota-live.mjs",
+    "verify:renew": "node scripts/verify-auto-renew.mjs",
+    "verify:icon": "node scripts/verify-icon-url.mjs",
+    "claim:client": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/claim-via-client.ps1"
+  },
+  "files": [
+    "index.mjs",
+    "qr-daemon.mjs",
+    "qr.mjs",
+    "ima-local-free.mjs",
+    "icon.png",
+    "README.md",
+    "README.en.md",
+    "icon-32.png",
+    "icon-64.png",
+    "icon-128.png",
+    "icon-256.png",
+    "icon-512.png",
+    "scripts",
+    "registry-entry.json"
+  ],
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "magpie",
+    "magpie-plugin",
+    "ima",
+    "ima-copilot",
+    "tencent"
+  ],
+  "license": "MIT",
+  "icon": "data:image/svg+xml;base64,PHN2ZyB2aWV3Qm94PSIwIDAgMTYgMTYiIGZpbGw9Im5vbmUiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyI+DQo8ZyBjbGlwLXBhdGg9InVybCgjY2xpcDBfNDEzXzYyNzU5KSI+DQo8cmVjdCB3aWR0aD0iMTYiIGhlaWdodD0iMTYiIHJ4PSIzLjUiIGZpbGw9IndoaXRlIi8+DQo8ZyBmaWx0ZXI9InVybCgjZmlsdGVyMF9mXzQxM182Mjc1OSkiPg0KPGNpcmNsZSBjeD0iNC4wNDY4OCIgY3k9IjE0LjEwOTQiIHI9IjYuNTQ2ODgiIGZpbGw9IiM0REVFOUUiLz4NCjwvZz4NCjxnIGZpbHRlcj0idXJsKCNmaWx0ZXIxX2ZfNDEzXzYyNzU5KSI+DQo8Y2lyY2xlIGN4PSIwLjE0MDYyNSIgY3k9IjYuMjAzMTIiIHI9IjcuOTIxODgiIGZpbGw9IiNGNkY3RkEiLz4NCjwvZz4NCjxnIGZpbHRlcj0idXJsKCNmaWx0ZXIyX2ZfNDEzXzYyNzU5KSI+DQo8Y2lyY2xlIGN4PSIxMC41OTM4IiBjeT0iMTkuMzc1IiByPSI3LjMxMjUiIGZpbGw9IiNENkU4MDciLz4NCjwvZz4NCjxwYXRoIGQ9Ik0xNS4wOTg4IDQuNDExMDZDMTUuNzc2OCAzLjgzNjEzIDE1LjY0MjQgMi41NTAzNSAxNC44MDIyIDEuNTM2NDFDMTMuOTYyIDAuNTIyNDcgMTIuNzMwNiAwLjE2OTM4NyAxMi4wNTYxIDAuNzQ0NjMxQzExLjM4MTUgMS4zMTk4NyAxMS41MTI0IDIuNjA1MzQgMTIuMzUyNiAzLjYxOTI4QzEzLjE5MjggNC42MzMyMyAxNC40MjA0IDQuOTg3NTYgMTUuMDk4OCA0LjQxMTA2WiIgZmlsbD0iYmxhY2siLz4NCjxwYXRoIGQ9Ik0wLjkwMTA1OCA0LjQxMTA2QzAuMjIzMzUgMy44MzYxMyAwLjM1NzQ1MyAyLjU1MDM1IDEuMTk4MDMgMS41MzY0MUMyLjAzODYgMC41MjI0NyAzLjI2ODk4IDAuMTY5Mzg3IDMuOTQzODcgMC43NDQ2MzFDNC42MTg3NyAxLjMxOTg3IDQuNDg3NDggMi42MDUzNCAzLjY0NjkgMy42MTkyOEMyLjgwNjMzIDQuNjMzMjMgMS41NzkwOCA0Ljk4NzU2IDAuOTAxMDU4IDQuNDExMDZaIiBmaWxsPSJibGFjayIvPg0KPHBhdGggZD0iTTMuMTE5NjggMTAuMTc3OUMyLjQ0MjE4IDkuNjAyNTkgMi41NzYyNCA4LjMxNjY1IDMuNDE2NTUgNy4zMDI5QzQuMjU2ODYgNi4yODkxNSA1LjQ4Njg2IDUuOTM0NzcgNi4xNjE1NSA2LjUwOTc3QzYuODM2MjQgNy4wODQ3NyA2LjcwNDk5IDguMzcwNzEgNS44NjQ5OSA5LjM4NDc3QzUuMDI0OTkgMTAuMzk4OCAzLjc5NzQ5IDEwLjc1MjkgMy4xMTk2OCAxMC4xNzc5WiIgZmlsbD0iYmxhY2siLz4NCjxwYXRoIGQ9Ik0xMC4xMzM5IDkuMzg0NzdDOS4yOTM5MSA4LjM3MDM5IDkuMTU5ODUgNy4wODQ0NiA5LjgzNzM1IDYuNTA5NzdDMTAuNTE0OSA1LjkzNTA4IDExLjc0MzYgNi4yODg1MiAxMi41ODI0IDcuMzAyODlDMTMuNDIxMSA4LjMxNzI3IDEzLjU1NjcgOS42MDI4OSAxMi44NzkyIDEwLjE3NzlDMTIuMjAxNyAxMC43NTI5IDEwLjk3MTEgMTAuMzk1NyAxMC4xMzM5IDkuMzg0NzdaIiBmaWxsPSJibGFjayIvPg0KPHBhdGggZD0iTTcuOTk5MDIgMTAuNDg5M0M4LjU4NjUyIDEwLjQ4OTMgOS4wNjE1MiAxMC4xOTQ5IDkuMDYxNTIgOS44MzMwMUM5LjA2MTUyIDkuNDcxMTMgOC41ODY1MiA5LjE3Njc2IDcuOTk5MDIgOS4xNzY3NkM3LjQxMTUyIDkuMTc2NzYgNi45MzY1MiA5LjQ3MTEzIDYuOTM2NTIgOS44MzMwMUM2LjkzNjUyIDEwLjE5NDkgNy40MTE1MiAxMC40ODkzIDcuOTk5MDIgMTAuNDg5M1oiIGZpbGw9ImJsYWNrIi8+DQo8L2c+DQo8cmVjdCB4PSIwLjI1IiB5PSIwLjI1IiB3aWR0aD0iMTUuNSIgaGVpZ2h0PSIxNS41IiByeD0iMy4yNSIgc3Ryb2tlPSJ3aGl0ZSIgc3Ryb2tlLW9wYWNpdHk9IjAuMDgiIHN0cm9rZS13aWR0aD0iMC41Ii8+DQo8ZGVmcz4NCjxmaWx0ZXIgaWQ9ImZpbHRlcjBfZl80MTNfNjI3NTkiIHg9Ii04Ljc1IiB5PSIxLjMxMjUiIHdpZHRoPSIyNS41OTM3IiBoZWlnaHQ9IjI1LjU5MzciIGZpbHRlclVuaXRzPSJ1c2VyU3BhY2VPblVzZSIgY29sb3ItaW50ZXJwb2xhdGlvbi1maWx0ZXJzPSJzUkdCIj4NCjxmZUZsb29kIGZsb29kLW9wYWNpdHk9IjAiIHJlc3VsdD0iQmFja2dyb3VuZEltYWdlRml4Ii8+DQo8ZmVCbGVuZCBtb2RlPSJub3JtYWwiIGluPSJTb3VyY2VHcmFwaGljIiBpbjI9IkJhY2tncm91bmRJbWFnZUZpeCIgcmVzdWx0PSJzaGFwZSIvPg0KPGZlR2F1c3NpYW5CbHVyIHN0ZERldmlhdGlvbj0iMy4xMjUiIHJlc3VsdD0iZWZmZWN0MV9mb3JlZ3JvdW5kQmx1cl80MTNfNjI3NTkiLz4NCjwvZmlsdGVyPg0KPGZpbHRlciBpZD0iZmlsdGVyMV9mXzQxM182Mjc1OSIgeD0iLTEwLjkwNjIiIHk9Ii00Ljg0Mzc1IiB3aWR0aD0iMjIuMDkzNyIgaGVpZ2h0PSIyMi4wOTM3IiBmaWx0ZXJVbml0cz0idXNlclNwYWNlT25Vc2UiIGNvbG9yLWludGVycG9sYXRpb24tZmlsdGVycz0ic1JHQiI+DQo8ZmVGbG9vZCBmbG9vZC1vcGFjaXR5PSIwIiByZXN1bHQ9IkJhY2tncm91bmRJbWFnZUZpeCIvPg0KPGZlQmxlbmQgbW9kZT0ibm9ybWFsIiBpbj0iU291cmNlR3JhcGhpYyIgaW4yPSJCYWNrZ3JvdW5kSW1hZ2VGaXgiIHJlc3VsdD0ic2hhcGUiLz4NCjxmZUdhdXNzaWFuQmx1ciBzdGREZXZpYXRpb249IjEuNTYyNSIgcmVzdWx0PSJlZmZlY3QxX2ZvcmVncm91bmRCbHVyXzQxM182Mjc1OSIvPg0KPC9maWx0ZXI+DQo8ZmlsdGVyIGlkPSJmaWx0ZXIyX2ZfNDEzXzYyNzU5IiB4PSItMi45Njg3NSIgeT0iNS44MTI1IiB3aWR0aD0iMjcuMTI1IiBoZWlnaHQ9IjI3LjEyNSIgZmlsdGVyVW5pdHM9InVzZXJTcGFjZU9uVXNlIiBjb2xvci1pbnRlcnBvbGF0aW9uLWZpbHRlcnM9InNSR0IiPg0KPGZlRmxvb2QgZmxvb2Qtb3BhY2l0eT0iMCIgcmVzdWx0PSJCYWNrZ3JvdW5kSW1hZ2VGaXgiLz4NCjxmZUJsZW5kIG1vZGU9Im5vcm1hbCIgaW49IlNvdXJjZUdyYXBoaWMiIGluMj0iQmFja2dyb3VuZEltYWdlRml4IiByZXN1bHQ9InNoYXBlIi8+DQo8ZmVHYXVzc2lhbkJsdXIgc3RkRGV2aWF0aW9uPSIzLjEyNSIgcmVzdWx0PSJlZmZlY3QxX2ZvcmVncm91bmRCbHVyXzQxM182Mjc1OSIvPg0KPC9maWx0ZXI+DQo8Y2xpcFBhdGggaWQ9ImNsaXAwXzQxM182Mjc1OSI+DQo8cmVjdCB3aWR0aD0iMTYiIGhlaWdodD0iMTYiIHJ4PSIzLjUiIGZpbGw9IndoaXRlIi8+DQo8L2NsaXBQYXRoPg0KPC9kZWZzPg0KPC9zdmc+DQo=",
+  "author": "dongsujiang0205-coder",
+  "contributors": [
+    "Johorion"
+  ],
+  "homepage": "https://github.com/Johorion/magpie-ima-free-copilot#readme",
+  "bugs": {
+    "url": "https://github.com/Johorion/magpie-ima-free-copilot/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Johorion/magpie-ima-free-copilot.git"
+  },
+  "magpie": {
+    "name": "magpie-ima free&copilot"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

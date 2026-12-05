@@ -1,0 +1,11 @@
+{
+  "package": "@johorion/magpie-ima-free-copilot",
+  "name": "magpie-ima free&copilot",
+  "providers": [
+    "ima"
+  ],
+  "summary": {
+    "zh": "登录腾讯 ima.copilot（扫码或读本机客户端），把它的知识库免费模型与 copilot 模型接进 magpie / OpenCode，消耗账号自己的算力；卡片显示算力余额，每日登录福利按证据如实汇报。",
+    "en": "Sign in to Tencent ima.copilot (QR code, or read the local desktop client) and put its free knowledge-base models and paid copilot models in front of an agent, drawn on the account's own 算力. The card shows the balance, and the daily login reward is reported from evidence."
+  }
+}
